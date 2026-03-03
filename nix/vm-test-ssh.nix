@@ -112,7 +112,7 @@ in
       ).strip()
       assert "Hello nixho" in result3, f"Other host should also return Hello nixho, got: {result3}"
 
-      # --- Test 4: Unmapped IP returns command-not-found ---
+      # --- Test 4: Unmapped IP auth rejected (no hostname from reverse lookup) ---
       # Pick an IP in the prefix that was never resolved via DNS
       unmapped = "fd00:1::ffff:0"
       exit_code = client.execute(
@@ -122,5 +122,17 @@ in
       )[0]
       assert exit_code != 0, f"Connection to unmapped IP should fail, got exit {exit_code}"
       print(f"Unmapped IP correctly rejected (exit code {exit_code})")
+
+      # --- Test 5: Unknown command returns command-not-found ---
+      exit_unknown, output_unknown = client.execute(
+        "ssh -p ${toString sshPort} -o StrictHostKeyChecking=no "
+        "-o UserKnownHostsFile=/root/.ssh/known_hosts "
+        f"root@{addr} 'echo hello' 2>&1"
+      )
+      assert exit_unknown == 127, f"Unknown command should exit 127, got {exit_unknown}"
+      assert "command not found" in output_unknown, (
+        f"Expected 'command not found' in output, got: {output_unknown!r}"
+      )
+      print(f"Unknown command correctly rejected (exit {exit_unknown})")
     '';
   }

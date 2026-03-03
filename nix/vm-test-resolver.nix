@@ -87,6 +87,10 @@ in
       assert "SOA" in soa, f"SOA query should return SOA record, got: {soa}"
       assert "ns1.nixho.st" in soa, f"SOA should reference ns1.nixho.st, got: {soa}"
 
+      # --- Test 6b: NS record for zone apex ---
+      ns_result = client.succeed("dig +short NS nixho.st @fd00::1").strip()
+      assert "ns1.nixho.st" in ns_result, f"NS should reference ns1.nixho.st, got: {ns_result}"
+
       # --- Test 7: A record is empty before set-ipv4, present after ---
       # Use @fd00::1 to bypass resolved caching of the empty response
       a_empty = client.succeed("dig +short A host1.nixho.st @fd00::1").strip()

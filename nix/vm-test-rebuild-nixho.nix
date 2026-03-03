@@ -17,6 +17,8 @@ in
     nodes.server = {
       imports = [self.nixosModules.default];
 
+      environment.systemPackages = [pkgs.sqlite];
+
       services.nixho = {
         enable = true;
         ipv6Prefix = "fd00:1::/64";
@@ -124,5 +126,13 @@ in
       # The profile should be namespaced under nixho/deploy1/
       server.succeed("test -e /nix/var/nix/profiles/nixho/deploy1/system")
       print("namespaced profile created successfully")
+
+      # --- Test 5: Deployment was recorded in DB ---
+      deployment_out = server.succeed(
+        "sqlite3 /var/lib/nixho/nixho.db \"SELECT hostname, system_path FROM deployments WHERE hostname='deploy1'\""
+      ).strip()
+      assert "deploy1" in deployment_out, f"Deployment should record hostname, got: {deployment_out}"
+      assert "${systemPath}" in deployment_out, f"Deployment should record system_path, got: {deployment_out}"
+      print("deployment recorded in DB")
     '';
   }
