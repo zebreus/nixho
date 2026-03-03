@@ -17,6 +17,8 @@ ENVIRONMENT VARIABLES:
   NIXHO_DNS_PREFIX    IPv6 prefix in CIDR notation (e.g. fd00:1::/64) (required)
   NIXHO_DNS_LISTEN    Listen address [default: ::]
   NIXHO_DNS_PORT      DNS port [default: 53]
+  NIXHO_SSH_LISTEN    SSH listen address [default: ::]
+  NIXHO_SSH_PORT      SSH port [default: 22]
   NIXHO_IPV4_NAME     Name to assign IPv4 to (required for set-ipv4)
   NIXHO_IPV4_ADDR     IPv4 address to assign (required for set-ipv4)"
 )]
@@ -39,8 +41,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     match config.command {
         Command::Serve => {
-            let service = nixho_dns::DnsService::new(db, config.dns)?;
-            service.serve().await
+            let dns_service = nixho_dns::DnsService::new(db.clone(), config.dns)?;
+            let ssh_service =
+                nixho_ssh::SshService::new(db, dns_service.store().clone(), config.ssh)?;
+
+            tokio::try_join!(dns_service.serve(), ssh_service.serve())?;
+            Ok(())
         }
         Command::SetIpv4 { name, addr } => {
             let service = nixho_dns::DnsService::new(db, config.dns)?;

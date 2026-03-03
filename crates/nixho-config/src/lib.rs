@@ -27,6 +27,8 @@ pub const NIXHO_DNS_LISTEN: &str = "NIXHO_DNS_LISTEN";
 pub const NIXHO_DNS_PORT: &str = "NIXHO_DNS_PORT";
 pub const NIXHO_IPV4_NAME: &str = "NIXHO_IPV4_NAME";
 pub const NIXHO_IPV4_ADDR: &str = "NIXHO_IPV4_ADDR";
+pub const NIXHO_SSH_LISTEN: &str = "NIXHO_SSH_LISTEN";
+pub const NIXHO_SSH_PORT: &str = "NIXHO_SSH_PORT";
 
 // --- IPv6 prefix with CIDR length ---
 
@@ -86,6 +88,13 @@ pub struct DnsConfig {
     pub listen: SocketAddr,
 }
 
+// --- SSH configuration ---
+
+#[derive(Debug, Clone)]
+pub struct SshConfig {
+    pub listen: SocketAddr,
+}
+
 // --- Top-level commands ---
 
 #[derive(Debug, Clone)]
@@ -101,6 +110,7 @@ pub struct Config {
     pub command: Command,
     pub db_path: PathBuf,
     pub dns: DnsConfig,
+    pub ssh: SshConfig,
 }
 
 impl Config {
@@ -140,6 +150,25 @@ impl Config {
             listen,
         };
 
+        let ssh_listen_addr = env_or(NIXHO_SSH_LISTEN, "::");
+        let ssh_port: u16 =
+            env_or(NIXHO_SSH_PORT, "22")
+                .parse()
+                .map_err(|e| ConfigError::InvalidValue {
+                    var: NIXHO_SSH_PORT,
+                    reason: format!("{e}"),
+                })?;
+
+        let ssh_listen: SocketAddr = format!("[{ssh_listen_addr}]:{ssh_port}")
+            .parse()
+            .or_else(|_| format!("{ssh_listen_addr}:{ssh_port}").parse())
+            .map_err(|e| ConfigError::InvalidValue {
+                var: NIXHO_SSH_LISTEN,
+                reason: format!("{e}"),
+            })?;
+
+        let ssh = SshConfig { listen: ssh_listen };
+
         let command = match command_str.as_str() {
             "serve" => Command::Serve,
             "set-ipv4" => {
@@ -163,6 +192,7 @@ impl Config {
             command,
             db_path,
             dns,
+            ssh,
         })
     }
 }

@@ -7,7 +7,7 @@
   cfg = config.services.nixho;
 in {
   options.services.nixho = {
-    enable = lib.mkEnableOption "nixho DNS service";
+    enable = lib.mkEnableOption "nixho DNS and SSH service";
 
     zone = lib.mkOption {
       type = lib.types.str;
@@ -32,6 +32,18 @@ in {
       description = "Port the DNS server listens on.";
     };
 
+    sshPort = lib.mkOption {
+      type = lib.types.port;
+      default = 22;
+      description = "Port the SSH server listens on.";
+    };
+
+    sshListenAddress = lib.mkOption {
+      type = lib.types.str;
+      default = "::";
+      description = "Address the SSH server listens on.";
+    };
+
     dataDir = lib.mkOption {
       type = lib.types.str;
       default = "/var/lib/nixho";
@@ -41,7 +53,7 @@ in {
 
   config = lib.mkIf cfg.enable {
     systemd.services.nixho = {
-      description = "nixho DNS server";
+      description = "nixho DNS and SSH server";
       wantedBy = ["multi-user.target"];
       after = ["network.target"];
 
@@ -51,20 +63,20 @@ in {
         NIXHO_DNS_PREFIX = cfg.ipv6Prefix;
         NIXHO_DNS_LISTEN = cfg.listenAddress;
         NIXHO_DNS_PORT = toString cfg.dnsPort;
+        NIXHO_SSH_LISTEN = cfg.sshListenAddress;
+        NIXHO_SSH_PORT = toString cfg.sshPort;
       };
 
       serviceConfig = {
         ExecStart = "${pkgs.nixho}/bin/nixho";
-        DynamicUser = true;
         StateDirectory = "nixho";
         Restart = "on-failure";
-        AmbientCapabilities = lib.mkIf (cfg.dnsPort < 1024) "CAP_NET_BIND_SERVICE";
       };
     };
 
     networking.firewall = {
       allowedUDPPorts = [cfg.dnsPort];
-      allowedTCPPorts = [cfg.dnsPort];
+      allowedTCPPorts = [cfg.dnsPort cfg.sshPort];
     };
   };
 }

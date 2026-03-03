@@ -1,0 +1,17 @@
+[package]
+name = "nixho-ssh"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nixho-store = { path = "../nixho-store" }
+nixho-dns = { path = "../nixho-dns" }
+nixho-config = { path = "../nixho-config" }
+russh = { workspace = true }
+async-trait = { workspace = true }
+rusqlite = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }
+rand = "0.8"
+ssh-key = { version = "0.6", features = ["ed25519"] }

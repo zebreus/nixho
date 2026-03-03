@@ -1,0 +1,343 @@
+use std::process::Stdio;
+use std::sync::Arc;
+
+use russh::keys::PublicKey;
+use russh::server::{Auth, Handler, Msg, Session};
+use russh::{Channel, ChannelId};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::Command;
+use tokio::sync::Mutex;
+
+use crate::command::{self, ExecCommand};
+use crate::deployments::DeploymentStore;
+use crate::store::SshStore;
+
+/// Per-connection SSH handler.
+pub struct NixhoSshHandler {
+    /// Hostname derived from destination IP reverse lookup, or None for unmapped IPs.
+    hostname: Option<String>,
+    ssh_store: SshStore,
+    deployment_store: DeploymentStore,
+    /// Tracks spawned child processes per channel so `data` can forward stdin.
+    children: Arc<Mutex<std::collections::HashMap<ChannelId, tokio::process::Child>>>,
+}
+
+impl NixhoSshHandler {
+    pub fn new(
+        hostname: Option<String>,
+        ssh_store: SshStore,
+        deployment_store: DeploymentStore,
+    ) -> Self {
+        Self {
+            hostname,
+            ssh_store,
+            deployment_store,
+            children: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum HandlerError {
+    #[error("ssh store error: {0}")]
+    Store(#[from] crate::store::SshStoreError),
+    #[error("russh error: {0}")]
+    Russh(#[from] russh::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+}
+
+impl Handler for NixhoSshHandler {
+    type Error = HandlerError;
+
+    async fn auth_publickey(
+        &mut self,
+        _user: &str,
+        public_key: &PublicKey,
+    ) -> Result<Auth, Self::Error> {
+        let Some(hostname) = &self.hostname else {
+            return Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            });
+        };
+        let accepted = self.ssh_store.tofu_check(hostname, public_key)?;
+        if accepted {
+            Ok(Auth::Accept)
+        } else {
+            Ok(Auth::Reject {
+                proceed_with_methods: None,
+                partial_success: false,
+            })
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        _session: &mut Session,
+    ) -> Result<bool, Self::Error> {
+        tracing::debug!(
+            hostname = ?self.hostname,
+            channel = ?channel.id(),
+            "session channel opened"
+        );
+        Ok(true)
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let cmd_str = String::from_utf8_lossy(data);
+        tracing::info!(hostname = ?self.hostname, cmd = %cmd_str, "exec request");
+
+        let Some(hostname) = &self.hostname else {
+            return self.handle_unmapped(channel, &cmd_str, session).await;
+        };
+        let hostname = hostname.clone();
+
+        match command::classify(&cmd_str) {
+            ExecCommand::NixStoreServe { .. } => {
+                self.handle_nix_store_serve(channel, &cmd_str, session)
+                    .await
+            }
+            ExecCommand::NixDaemonStdio => {
+                self.handle_nix_daemon_stdio(channel, &cmd_str, session)
+                    .await
+            }
+            ExecCommand::NixEnvSet { path, .. } => {
+                let rewritten = command::rewrite_profile_command(&cmd_str, &hostname);
+                self.handle_nix_env_set(channel, &rewritten, &hostname, path, session)
+                    .await
+            }
+            ExecCommand::Activation { action } => {
+                let system_path = command::extract_system_path(&cmd_str).map(String::from);
+                self.handle_activation(channel, action, &hostname, system_path.as_deref(), session)
+                    .await
+            }
+            ExecCommand::Unknown(_) => self.handle_unknown(channel, &cmd_str, session).await,
+        }
+    }
+
+    async fn data(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let mut children = self.children.lock().await;
+        if let Some(child) = children.get_mut(&channel)
+            && let Some(stdin) = child.stdin.as_mut()
+        {
+            let _ = stdin.write_all(data).await;
+        }
+        Ok(())
+    }
+
+    async fn channel_eof(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let mut children = self.children.lock().await;
+        if let Some(child) = children.get_mut(&channel) {
+            child.stdin.take();
+        }
+        Ok(())
+    }
+}
+
+impl NixhoSshHandler {
+    async fn handle_unmapped(
+        &self,
+        channel: ChannelId,
+        cmd: &str,
+        session: &mut Session,
+    ) -> Result<(), HandlerError> {
+        tracing::warn!(cmd = %cmd, "exec on unmapped IP");
+        session.channel_success(channel)?;
+        let first_word = cmd.split_whitespace().next().unwrap_or(cmd);
+        let msg = format!("bash: {first_word}: command not found\n");
+        session.extended_data(channel, 1, msg.as_bytes().into())?;
+        session.exit_status_request(channel, 127)?;
+        session.close(channel)?;
+        Ok(())
+    }
+
+    async fn handle_nix_store_serve(
+        &self,
+        channel: ChannelId,
+        cmd: &str,
+        session: &mut Session,
+    ) -> Result<(), HandlerError> {
+        session.channel_success(channel)?;
+        self.spawn_and_pipe(channel, cmd, session).await
+    }
+
+    async fn handle_nix_daemon_stdio(
+        &self,
+        channel: ChannelId,
+        cmd: &str,
+        session: &mut Session,
+    ) -> Result<(), HandlerError> {
+        session.channel_success(channel)?;
+        self.spawn_and_pipe(channel, cmd, session).await
+    }
+
+    async fn handle_nix_env_set(
+        &self,
+        channel: ChannelId,
+        rewritten_cmd: &str,
+        hostname: &str,
+        system_path: &str,
+        session: &mut Session,
+    ) -> Result<(), HandlerError> {
+        session.channel_success(channel)?;
+
+        if let Err(e) = self.deployment_store.record(hostname, system_path) {
+            tracing::error!(%e, "failed to record deployment");
+        }
+
+        let profile_dir = format!("/nix/var/nix/profiles/nixho/{hostname}");
+        if let Err(e) = std::fs::create_dir_all(&profile_dir) {
+            tracing::error!(%e, %profile_dir, "failed to create profile directory");
+        }
+
+        self.spawn_and_pipe(channel, rewritten_cmd, session).await
+    }
+
+    async fn handle_activation(
+        &self,
+        channel: ChannelId,
+        action: &str,
+        hostname: &str,
+        system_path: Option<&str>,
+        session: &mut Session,
+    ) -> Result<(), HandlerError> {
+        tracing::info!(%hostname, %action, ?system_path, "activation intercepted");
+        session.channel_success(channel)?;
+        session.data(channel, "Hello nixho\n".as_bytes().into())?;
+        session.exit_status_request(channel, 0)?;
+        session.close(channel)?;
+        Ok(())
+    }
+
+    async fn handle_unknown(
+        &self,
+        channel: ChannelId,
+        cmd: &str,
+        session: &mut Session,
+    ) -> Result<(), HandlerError> {
+        tracing::warn!(cmd = %cmd, "unknown exec command");
+        session.channel_success(channel)?;
+        let first_word = cmd.split_whitespace().next().unwrap_or(cmd);
+        let msg = format!("bash: {first_word}: command not found\n");
+        session.extended_data(channel, 1, msg.as_bytes().into())?;
+        session.exit_status_request(channel, 127)?;
+        session.close(channel)?;
+        Ok(())
+    }
+
+    async fn spawn_and_pipe(
+        &self,
+        channel: ChannelId,
+        cmd: &str,
+        session: &mut Session,
+    ) -> Result<(), HandlerError> {
+        let child_result = Command::new("sh")
+            .arg("-c")
+            .arg(cmd)
+            .env(
+                "PATH",
+                "/run/current-system/sw/bin:/nix/var/nix/profiles/default/bin:/usr/bin:/bin",
+            )
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn();
+
+        let mut child = match child_result {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::error!(%e, cmd = %cmd, "failed to spawn subprocess");
+                let msg = format!("nixho: failed to execute: {e}\n");
+                session.extended_data(channel, 1, msg.as_bytes().into())?;
+                session.exit_status_request(channel, 126)?;
+                session.close(channel)?;
+                return Ok(());
+            }
+        };
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+
+        self.children.lock().await.insert(channel, child);
+
+        let channel_handle = session.handle();
+        let children = self.children.clone();
+
+        tokio::spawn(async move {
+            let mut tasks = Vec::new();
+
+            if let Some(mut stdout) = stdout {
+                let ch = channel_handle.clone();
+                tasks.push(tokio::spawn(async move {
+                    let mut buf = [0u8; 32768];
+                    loop {
+                        match stdout.read(&mut buf).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if ch.data(channel, buf[..n].into()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }));
+            }
+
+            if let Some(mut stderr) = stderr {
+                let ch = channel_handle.clone();
+                tasks.push(tokio::spawn(async move {
+                    let mut buf = [0u8; 32768];
+                    loop {
+                        match stderr.read(&mut buf).await {
+                            Ok(0) => break,
+                            Ok(n) => {
+                                if ch.extended_data(channel, 1, buf[..n].into()).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                }));
+            }
+
+            for task in tasks {
+                let _ = task.await;
+            }
+
+            let exit_code = {
+                let mut children = children.lock().await;
+                if let Some(mut child) = children.remove(&channel) {
+                    match child.wait().await {
+                        Ok(status) => status.code().unwrap_or(1) as u32,
+                        Err(_) => 1,
+                    }
+                } else {
+                    0
+                }
+            };
+
+            let _ = channel_handle.exit_status_request(channel, exit_code).await;
+            let _ = channel_handle.close(channel).await;
+        });
+
+        Ok(())
+    }
+}

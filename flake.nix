@@ -83,6 +83,11 @@
       };
 
       vm-test = import ./nix/vm-test-resolver.nix {inherit self system;};
+      vm-test-ssh = import ./nix/vm-test-ssh.nix {inherit self system;};
+      vm-test-rebuild-nixho = import ./nix/vm-test-rebuild-nixho.nix {inherit self system;};
+      vm-test-rebuild-reference = import ./nix/vm-test-rebuild-reference.nix {inherit self system;};
+      vm-test-rebuild-unmapped = import ./nix/vm-test-rebuild-unmapped.nix {inherit self system;};
+      vm-test-rebuild-substituter = import ./nix/vm-test-rebuild-substituter.nix {inherit self system;};
     });
 
     overlays.default = final: prev: {
