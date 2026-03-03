@@ -19,7 +19,7 @@
     rust-overlay,
     ...
   }: let
-    supportedSystems = ["x86_64-linux" "aarch64-linux"];
+    supportedSystems = ["x86_64-linux"];
     forAllSystems = f:
       nixpkgs.lib.genAttrs supportedSystems (system:
         f {
