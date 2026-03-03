@@ -1,5 +1,5 @@
 {
-  description = "nixho – a small HTTP greeting service";
+  description = "nixho – NixOS deployment and provisioning tool";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
@@ -82,7 +82,7 @@
         inherit src;
       };
 
-      vm-test = import ./nix/vm-test.nix {inherit self system;};
+      vm-test = import ./nix/vm-test-resolver.nix {inherit self system;};
     });
 
     overlays.default = final: prev: {

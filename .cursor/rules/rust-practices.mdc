@@ -7,7 +7,9 @@ alwaysApply: false
 # Rust Conventions
 
 - Use `?` for error propagation; avoid `.expect()` except for truly unreachable cases.
-- Keep logic in `nixho-lib`; binary crate handles HTTP, CLI, and wiring.
-- Tests: use `#[tokio::test]` for async handlers; `tower::ServiceExt::oneshot` for Axum routes.
+- Keep logic in library crates (`nixho-config`, `nixho-store`, `nixho-dns`, new ones on demand); binary crate handles CLI and wiring.
+- All configuration/env-var parsing lives in `nixho-config`. Service crates accept config structs, not raw strings.
+- Each service crate manages its own tables via the shared `Db` from `nixho-store`.
+- Tests: use `#[tokio::test]` for async; in-memory SQLite (`Db::open_in_memory()`) for store tests.
 - Clippy runs with `--deny warnings` in CI; fix all warnings before committing.
 - Use `cargo fmt`; the flake `fmt` check enforces formatting.

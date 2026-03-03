@@ -1,0 +1,14 @@
+[package]
+name = "nixho-dns"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+nixho-store = { path = "../nixho-store" }
+nixho-config = { path = "../nixho-config" }
+hickory-server = { workspace = true }
+async-trait = { workspace = true }
+rusqlite = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+thiserror = { workspace = true }

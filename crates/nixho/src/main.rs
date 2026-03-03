@@ -1,70 +1,57 @@
-use axum::{routing::get, Router};
 use clap::Parser;
-use std::net::SocketAddr;
+use nixho_config::{Command, Config};
 
+/// nixho – NixOS deployment and provisioning tool
+///
+/// All configuration is via environment variables.
+/// No CLI arguments are accepted (use --help to see available env vars).
 #[derive(Parser)]
-#[command(name = "nixho", about = "A small HTTP greeting service")]
-struct Cli {
-    #[arg(long, env = "NIXHO_PORT", default_value = "8080")]
-    port: u16,
-}
-
-async fn root() -> String {
-    nixho_lib::greeting()
-}
-
-fn app() -> Router {
-    Router::new().route("/", get(root))
-}
+#[command(
+    name = "nixho",
+    version,
+    after_help = "\
+ENVIRONMENT VARIABLES:
+  NIXHO_COMMAND       Command to run: 'serve' (default) or 'set-ipv4'
+  NIXHO_DB            Path to SQLite database [default: ./nixho.db]
+  NIXHO_DNS_ZONE      DNS zone name [default: nixho.st]
+  NIXHO_DNS_PREFIX    IPv6 prefix in CIDR notation (e.g. fd00:1::/64) (required)
+  NIXHO_DNS_LISTEN    Listen address [default: ::]
+  NIXHO_DNS_PORT      DNS port [default: 53]
+  NIXHO_IPV4_NAME     Name to assign IPv4 to (required for set-ipv4)
+  NIXHO_IPV4_ADDR     IPv4 address to assign (required for set-ipv4)"
+)]
+struct Cli {}
 
 #[tokio::main]
-async fn main() {
-    let cli = Cli::parse();
-    let addr = SocketAddr::from(([0, 0, 0, 0], cli.port));
-    eprintln!("listening on {addr}");
-    let listener = tokio::net::TcpListener::bind(addr)
-        .await
-        .expect("failed to bind");
-    axum::serve(listener, app()).await.expect("server error");
-}
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let _cli = Cli::parse();
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use axum::body::Body;
-    use axum::http::{Request, StatusCode};
-    use http_body_util::BodyExt;
-    use tower::ServiceExt;
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
 
-    #[tokio::test]
-    async fn root_returns_greeting() {
-        let response = app()
-            .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
-            .await
-            .unwrap();
+    let config = Config::from_env()?;
+    let db = nixho_store::Db::open(&config.db_path)?;
+    tracing::info!(path = %config.db_path.display(), "opened database");
 
-        assert_eq!(response.status(), StatusCode::OK);
-
-        let body = response.into_body().collect().await.unwrap().to_bytes();
-        let text = String::from_utf8(body.to_vec()).unwrap();
-        assert!(
-            text.contains("nixho"),
-            "response should contain nixho, got: {text}"
-        );
-    }
-
-    #[tokio::test]
-    async fn not_found_for_unknown_route() {
-        let response = app()
-            .oneshot(
-                Request::builder()
-                    .uri("/nonexistent")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-
-        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    match config.command {
+        Command::Serve => {
+            let service = nixho_dns::DnsService::new(db, config.dns)?;
+            service.serve().await
+        }
+        Command::SetIpv4 { name, addr } => {
+            let service = nixho_dns::DnsService::new(db, config.dns)?;
+            let record = service.set_ipv4(&name, addr)?;
+            tracing::info!(
+                name = %record.name,
+                ipv6 = %record.ipv6_addr,
+                ipv4 = ?record.ipv4_addr,
+                "updated IPv4 address"
+            );
+            Ok(())
+        }
     }
 }
