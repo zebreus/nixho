@@ -1,0 +1,14 @@
+---
+description: Nix/NixOS conventions for nixho
+globs: nix/**/*.nix flake.nix
+alwaysApply: false
+---
+
+# Nix Conventions
+
+- Use `lib.mkOption` with proper types (e.g. `lib.types.port`) for module options.
+- Use `lib.mkIf cfg.enable` for conditional config; avoid raw `if` where possible.
+- Keep options under `options.services.nixho`; config under `config = lib.mkIf cfg.enable`.
+- For systemd: `DynamicUser = true`, `Restart = "on-failure"`, `after = ["network.target"]`.
+- In vm-test.nix: use `machine.wait_for_unit` and `machine.wait_for_open_port` before assertions.
+- Prefer `toString` for numeric values in Nix strings (e.g. port).

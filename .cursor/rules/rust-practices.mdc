@@ -1,0 +1,13 @@
+---
+description: Rust coding standards for nixho
+globs: crates/**/*.rs
+alwaysApply: false
+---
+
+# Rust Conventions
+
+- Use `?` for error propagation; avoid `.expect()` except for truly unreachable cases.
+- Keep logic in `nixho-lib`; binary crate handles HTTP, CLI, and wiring.
+- Tests: use `#[tokio::test]` for async handlers; `tower::ServiceExt::oneshot` for Axum routes.
+- Clippy runs with `--deny warnings` in CI; fix all warnings before committing.
+- Use `cargo fmt`; the flake `fmt` check enforces formatting.

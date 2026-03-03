@@ -1,0 +1,15 @@
+---
+description: Core project conventions and personality
+alwaysApply: true
+---
+
+# nixho Conventions
+
+- **Minimal & readable**: Prefer simple, obvious code over clever solutions.
+- **Test first**: Run `nix build .#nixho` and `nix flake check` before committing. Add tests for new behavior.
+- **Structure**: Code in crates, deployment and setup in `nix`.
+- **Reference AGENTS.md** for build commands, project structure, and testing instructions.
+- **nix native**: The project is nix native. It will always be used with the nixos module
+- **Comprehensive testing**: Complex and hard to test features should have comprehensive nixos vm tests.
+- **No backwards compatibility**: We do never care about backwards compatibility. Always the bleeding edge.
+- **As self-contained as possible**: This project is just a binary plus a sqlite db next to it. 
