@@ -8,19 +8,11 @@
   };
 
   sshPort = 2222;
-
-  deployConfig = pkgs.nixos {
-    system.stateVersion = "24.11";
-    fileSystems."/" = {
-      device = "/dev/vda";
-      fsType = "ext4";
-    };
-    boot.loader.grub.device = "/dev/vda";
-  };
+  deployConfig = (import ./vm-test-deploy-config.nix) pkgs;
 in
   pkgs.testers.nixosTest {
     name = "nixho-rebuild-substituter";
-    globalTimeout = 300;
+    globalTimeout = 120;
 
     nodes.server = {
       imports = [self.nixosModules.default];
@@ -104,8 +96,8 @@ in
       reference.wait_for_unit("sshd.service")
       reference.wait_for_open_port(22)
 
-      client.wait_until_succeeds("ping -6 -c1 fd00::1", timeout=30)
-      client.wait_until_succeeds("ping -6 -c1 fd00::20", timeout=30)
+      client.wait_until_succeeds("ping -6 -c1 fd00::1", timeout=15)
+      client.wait_until_succeeds("ping -6 -c1 fd00::20", timeout=15)
 
       client.succeed("ssh-keygen -t ed25519 -f /root/.ssh/id_ed25519 -N \"\"")
 

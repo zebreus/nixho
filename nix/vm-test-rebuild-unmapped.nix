@@ -66,7 +66,7 @@ in
       server.wait_for_unit("nixho.service")
       server.wait_for_open_port(${toString sshPort})
 
-      client.wait_until_succeeds("ping -6 -c1 fd00::1", timeout=30)
+      client.wait_until_succeeds("ping -6 -c1 fd00::1", timeout=15)
       client.succeed("ssh-keygen -t ed25519 -f /root/.ssh/id_ed25519 -N \"\"")
 
       # Use an IP in the prefix range that was never resolved via DNS

@@ -52,7 +52,7 @@ in
       server.wait_for_open_port(53)
 
       client.wait_for_unit("systemd-resolved.service")
-      client.wait_until_succeeds("ping -6 -c1 fd00::1", timeout=30)
+      client.wait_until_succeeds("ping -6 -c1 fd00::1", timeout=15)
 
       client.succeed("resolvectl status")
 

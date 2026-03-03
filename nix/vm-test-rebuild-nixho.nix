@@ -8,21 +8,11 @@
   };
 
   sshPort = 2222;
-
-  # A minimal NixOS configuration that we'll deploy to the nixho server.
-  # We build its system closure on the client, then push it.
-  deployConfig = pkgs.nixos {
-    system.stateVersion = "24.11";
-    fileSystems."/" = {
-      device = "/dev/vda";
-      fsType = "ext4";
-    };
-    boot.loader.grub.device = "/dev/vda";
-  };
+  deployConfig = (import ./vm-test-deploy-config.nix) pkgs;
 in
   pkgs.testers.nixosTest {
     name = "nixho-rebuild";
-    globalTimeout = 300;
+    globalTimeout = 120;
 
     nodes.server = {
       imports = [self.nixosModules.default];
@@ -90,7 +80,7 @@ in
       server.wait_for_open_port(53)
       server.wait_for_open_port(${toString sshPort})
 
-      client.wait_until_succeeds("ping -6 -c1 fd00::1", timeout=30)
+      client.wait_until_succeeds("ping -6 -c1 fd00::1", timeout=15)
 
       client.succeed("ssh-keygen -t ed25519 -f /root/.ssh/id_ed25519 -N \"\"")
 
