@@ -6,6 +6,7 @@
 in
   pkgs.testers.nixosTest {
     name = "nixho";
+    globalTimeout = 45;
 
     nodes.machine = {
       imports = [self.nixosModules.default];
