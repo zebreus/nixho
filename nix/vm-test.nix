@@ -2,7 +2,10 @@
   self,
   system,
 }: let
-  pkgs = import self.inputs.nixpkgs {inherit system;};
+  pkgs = import self.inputs.nixpkgs {
+    inherit system;
+    overlays = [self.overlays.default];
+  };
 in
   pkgs.testers.nixosTest {
     name = "nixho";

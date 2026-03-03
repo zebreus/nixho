@@ -1,4 +1,4 @@
-flake: {
+{
   config,
   lib,
   pkgs,
@@ -23,7 +23,7 @@ in {
       after = ["network.target"];
 
       serviceConfig = {
-        ExecStart = "${flake.packages.${pkgs.system}.default}/bin/nixho --port ${toString cfg.port}";
+        ExecStart = "${pkgs.nixho}/bin/nixho --port ${toString cfg.port}";
         DynamicUser = true;
         Restart = "on-failure";
       };

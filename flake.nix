@@ -85,7 +85,11 @@
       vm-test = import ./nix/vm-test.nix {inherit self system;};
     });
 
-    nixosModules.default = import ./nix/module.nix self;
+    overlays.default = final: prev: {
+      nixho = self.packages.${prev.stdenv.hostPlatform.system}.nixho;
+    };
+
+    nixosModules.default = import ./nix/module.nix;
 
     devShells = forAllSystems ({pkgs, ...}: let
       rustToolchain = pkgs.rust-bin.stable.latest.default.override {
