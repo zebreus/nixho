@@ -1,0 +1,92 @@
+{
+  description = "nixho – a small HTTP greeting service";
+
+  inputs = {
+    nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+
+    crane.url = "github:ipetkov/crane";
+
+    rust-overlay = {
+      url = "github:oxalica/rust-overlay";
+      inputs.nixpkgs.follows = "nixpkgs";
+    };
+  };
+
+  outputs = {
+    self,
+    nixpkgs,
+    crane,
+    rust-overlay,
+    ...
+  }: let
+    supportedSystems = ["x86_64-linux" "aarch64-linux"];
+    forAllSystems = f:
+      nixpkgs.lib.genAttrs supportedSystems (system:
+        f {
+          inherit system;
+          pkgs = import nixpkgs {
+            inherit system;
+            overlays = [rust-overlay.overlays.default];
+          };
+        });
+  in {
+    packages = forAllSystems ({pkgs, ...}: let
+      rustToolchain = pkgs.rust-bin.stable.latest.default;
+      craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
+      src = craneLib.cleanCargoSource ./.;
+      commonArgs = {
+        inherit src;
+        strictDeps = true;
+      };
+      cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+    in {
+      default = craneLib.buildPackage (commonArgs
+        // {
+          inherit cargoArtifacts;
+        });
+    });
+
+    checks = forAllSystems ({
+      system,
+      pkgs,
+    }: let
+      rustToolchain = pkgs.rust-bin.stable.latest.default;
+      craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
+      src = craneLib.cleanCargoSource ./.;
+      commonArgs = {
+        inherit src;
+        strictDeps = true;
+      };
+      cargoArtifacts = craneLib.buildDepsOnly commonArgs;
+    in {
+      clippy = craneLib.cargoClippy (commonArgs
+        // {
+          inherit cargoArtifacts;
+          cargoClippyExtraArgs = "--all-targets -- --deny warnings";
+        });
+
+      tests = craneLib.cargoTest (commonArgs
+        // {
+          inherit cargoArtifacts;
+        });
+
+      fmt = craneLib.cargoFmt {
+        inherit src;
+      };
+
+      vm-test = import ./nix/vm-test.nix {inherit self system;};
+    });
+
+    nixosModules.default = import ./nix/module.nix self;
+
+    devShells = forAllSystems ({pkgs, ...}: let
+      rustToolchain = pkgs.rust-bin.stable.latest.default.override {
+        extensions = ["rust-src" "rust-analyzer"];
+      };
+    in {
+      default = pkgs.mkShell {
+        buildInputs = [rustToolchain];
+      };
+    });
+  };
+}
