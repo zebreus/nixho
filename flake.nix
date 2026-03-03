@@ -39,11 +39,19 @@
         strictDeps = true;
       };
       cargoArtifacts = craneLib.buildDepsOnly commonArgs;
-    in {
-      default = craneLib.buildPackage (commonArgs
+      app = craneLib.buildPackage (commonArgs
         // {
           inherit cargoArtifacts;
         });
+      devRustToolchain = pkgs.rust-bin.stable.latest.default.override {
+        extensions = ["rust-src" "rust-analyzer"];
+      };
+    in {
+      default = pkgs.buildEnv {
+        name = "nixho-dev";
+        paths = [devRustToolchain pkgs.stdenv.cc];
+      };
+      nixho = app;
     });
 
     checks = forAllSystems ({
