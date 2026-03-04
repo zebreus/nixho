@@ -196,6 +196,7 @@
       vm-test-rebuild-substituter = import ./nix/vm-test-rebuild-substituter.nix {inherit self system;};
       vm-test-deploy-vm = import ./nix/vm-test-deploy-vm.nix {inherit self system;};
       vm-test-ipv6-routing = import ./nix/vm-test-ipv6-routing.nix {inherit self system;};
+      vm-test-streaming = import ./nix/vm-test-streaming.nix {inherit self system;};
     });
 
     overlays.default = final: prev: {

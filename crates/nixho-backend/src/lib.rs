@@ -3,6 +3,19 @@ pub mod store;
 
 use std::net::Ipv6Addr;
 
+/// A streaming activation handle returned by [`Backend::activate`].
+///
+/// The `output` receiver yields raw bytes (stdout + stderr) as they are
+/// produced by the inner-VM's `switch-to-configuration` process.  Once the
+/// channel is drained (the sender is dropped), callers should `await` the
+/// `exit_code` handle to obtain the final exit code.
+pub struct ActivationStream {
+    /// Byte chunks streamed from the inner VM in real time.
+    pub output: tokio::sync::mpsc::Receiver<Vec<u8>>,
+    /// Resolves to the exit code once all output has been produced.
+    pub exit_code: tokio::task::JoinHandle<Result<u32, BackendError>>,
+}
+
 /// Result of provisioning a VM.
 #[derive(Debug, Clone)]
 pub struct ProvisionResult {
@@ -47,16 +60,16 @@ pub trait Backend: Send + Sync + 'static {
     ) -> Result<ProvisionResult, BackendError>;
 
     /// Run activation: copy the closure to the inner VM and run
-    /// `switch-to-configuration`. Re-applies the IPv6 address afterwards
-    /// since switch-to-configuration may reset network interfaces.
-    /// Returns (exit_code, output_chunks).
+    /// `switch-to-configuration`. Output is streamed in real time via
+    /// [`ActivationStream`]; the exit code is available once the stream is
+    /// exhausted.
     async fn activate(
         &self,
         hostname: &str,
         system_path: &str,
         vm_ipv4: std::net::Ipv4Addr,
         ipv6_block: std::net::Ipv6Addr,
-    ) -> Result<(u32, Vec<Vec<u8>>), BackendError>;
+    ) -> Result<ActivationStream, BackendError>;
 
     /// Destroy (stop + undefine) the VM for a given hostname.
     async fn destroy(&self, hostname: &str) -> Result<(), BackendError>;

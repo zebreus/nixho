@@ -2,10 +2,11 @@ use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 
+use tokio::io::AsyncReadExt;
 use tokio::process::Command;
 
 use crate::store::BackendStore;
-use crate::{Backend, ProvisionResult};
+use crate::{ActivationStream, Backend, ProvisionResult};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LibvirtError {
@@ -467,7 +468,7 @@ impl Backend for LibvirtBackend {
         system_path: &str,
         vm_ipv4: Ipv4Addr,
         ipv6_block: Ipv6Addr,
-    ) -> Result<(u32, Vec<Vec<u8>>), crate::BackendError> {
+    ) -> Result<ActivationStream, crate::BackendError> {
         self.do_activate(hostname, system_path, vm_ipv4, ipv6_block)
             .await
             .map_err(crate::BackendError::other)
@@ -871,134 +872,180 @@ impl LibvirtBackend {
         system_path: &str,
         vm_ipv4: Ipv4Addr,
         ipv6_block: Ipv6Addr,
-    ) -> Result<(u32, Vec<Vec<u8>>), LibvirtError> {
+    ) -> Result<ActivationStream, LibvirtError> {
         let ip_str = vm_ipv4.to_string();
         let key_path = self.ensure_ssh_key().await?;
         let key_str = key_path.to_str().unwrap_or("").to_string();
         let ssh_opts = format!(
-            "-i {} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null",
-            key_str
+            "-i {key_str} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
         );
-        let mut output_chunks: Vec<Vec<u8>> = Vec::new();
+        let hostname = hostname.to_string();
+        let system_path = system_path.to_string();
 
-        // SSH is already set up during provision (authorized_keys installed via
-        // sshpass), so we can proceed directly with key-based SSH.
+        // Channel with a generous buffer so the background task rarely blocks.
+        let (tx, rx) = tokio::sync::mpsc::channel::<Vec<u8>>(64);
 
-        // Step 1: Copy the closure to the inner VM
-        let msg = format!("nixho: copying closure to {hostname} ({ip_str})...\n");
-        output_chunks.push(msg.into_bytes());
-
-        let nix_copy_status = Command::new("nix")
-            .args(["copy", "--to", &format!("ssh://root@{ip_str}"), system_path])
-            .env("NIX_SSHOPTS", &ssh_opts)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .status()
-            .await?;
-
-        if !nix_copy_status.success() {
-            let msg = format!("nixho: nix copy failed with status {nix_copy_status}\n");
-            output_chunks.push(msg.into_bytes());
-            return Ok((nix_copy_status.code().unwrap_or(1) as u32, output_chunks));
+        // Helper: send a status line, ignoring send errors (client may have
+        // disconnected but we still want activation to complete).
+        macro_rules! send {
+            ($tx:expr, $msg:expr) => {
+                let _ = $tx.send($msg.into_bytes()).await;
+            };
         }
 
-        let msg = format!("nixho: activating {system_path} on {hostname}...\n");
-        output_chunks.push(msg.into_bytes());
+        let handle = tokio::spawn(async move {
+            // Step 1: Copy the closure to the inner VM via `nix copy`.
+            send!(tx, format!("nixho: copying closure to {hostname} ({ip_str})...\n"));
 
-        // Step 2: Set the profile on the inner VM
-        let profile_status = Command::new("ssh")
-            .args([
-                "-i",
-                &key_str,
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                &format!("root@{ip_str}"),
-                &format!("nix-env -p /nix/var/nix/profiles/system --set {system_path}"),
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .status()
-            .await?;
+            let mut nix_copy = Command::new("nix")
+                .args(["copy", "--to", &format!("ssh://root@{ip_str}"), &system_path])
+                .env("NIX_SSHOPTS", &ssh_opts)
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|e| crate::BackendError::other(std::io::Error::other(format!("nix copy spawn failed: {e}"))))?;
 
-        if !profile_status.success() {
-            let msg = format!("nixho: profile set failed with status {profile_status}\n");
-            output_chunks.push(msg.into_bytes());
-        }
+            // Stream stderr of nix copy (progress output goes there).
+            if let Some(mut stderr) = nix_copy.stderr.take() {
+                let tx2 = tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stderr.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let _ = tx2.send(buf[..n].to_vec()).await;
+                            }
+                        }
+                    }
+                });
+            }
 
-        // Step 3: Run switch-to-configuration on the inner VM
-        let child_output = Command::new("ssh")
-            .args([
-                "-i",
-                &key_str,
-                "-o",
-                "StrictHostKeyChecking=no",
-                "-o",
-                "UserKnownHostsFile=/dev/null",
-                &format!("root@{ip_str}"),
-                &format!("{system_path}/bin/switch-to-configuration switch"),
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .output()
-            .await?;
+            let nix_copy_status = nix_copy
+                .wait()
+                .await
+                .map_err(|e| crate::BackendError::other(std::io::Error::other(format!("nix copy wait failed: {e}"))))?;
 
-        if !child_output.stdout.is_empty() {
-            output_chunks.push(child_output.stdout);
-        }
-        if !child_output.stderr.is_empty() {
-            output_chunks.push(child_output.stderr);
-        }
+            if !nix_copy_status.success() {
+                send!(tx, format!("nixho: nix copy failed with status {nix_copy_status}\n"));
+                return Ok::<u32, crate::BackendError>(nix_copy_status.code().unwrap_or(1) as u32);
+            }
 
-        let code = child_output.status.code().unwrap_or(1) as u32;
+            send!(tx, format!("nixho: activating {system_path} on {hostname}...\n"));
 
-        // Step 4: Re-apply the IPv6 address on the inner VM.
-        // switch-to-configuration may reset network interfaces, removing the
-        // address that was set up during initial boot by nixho-ipv6.sh.
-        if code == 0 {
-            let ipv6_addr = format!("{ipv6_block}/128");
-            let gw_ip = Ipv6Addr::from(u128::from(ipv6_block) + 1);
-            let ipv6_cmd = format!(
-                "IFACE=$(ip -o link show | grep -v '^[0-9]*: lo' | head -1 | cut -d: -f2 | tr -d ' ') && \
-                 ip link set \"$IFACE\" up 2>/dev/null; \
-                 ip -6 addr add {ipv6_addr} dev \"$IFACE\" 2>/dev/null || true; \
-                 ip -6 route replace default via {gw_ip} dev \"$IFACE\" onlink 2>/dev/null || true"
-            );
-
-            let reapply = Command::new("ssh")
+            // Step 2: Set the system profile on the inner VM.
+            let profile_status = Command::new("ssh")
                 .args([
-                    "-i",
-                    &key_str,
-                    "-o",
-                    "StrictHostKeyChecking=no",
-                    "-o",
-                    "UserKnownHostsFile=/dev/null",
+                    "-i", &key_str,
+                    "-o", "StrictHostKeyChecking=no",
+                    "-o", "UserKnownHostsFile=/dev/null",
                     &format!("root@{ip_str}"),
-                    &ipv6_cmd,
+                    &format!("nix-env -p /nix/var/nix/profiles/system --set {system_path}"),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await
+                .map_err(|e| crate::BackendError::other(std::io::Error::other(format!("ssh profile set failed: {e}"))))?;
+
+            if !profile_status.success() {
+                send!(tx, format!("nixho: profile set failed with status {profile_status}\n"));
+            }
+
+            // Step 3: Run switch-to-configuration on the inner VM, streaming
+            // its stdout and stderr to the client in real time.
+            let mut child = Command::new("ssh")
+                .args([
+                    "-i", &key_str,
+                    "-o", "StrictHostKeyChecking=no",
+                    "-o", "UserKnownHostsFile=/dev/null",
+                    &format!("root@{ip_str}"),
+                    &format!("{system_path}/bin/switch-to-configuration switch"),
                 ])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
-                .status()
-                .await;
+                .spawn()
+                .map_err(|e| crate::BackendError::other(std::io::Error::other(format!("ssh switch-to-config spawn failed: {e}"))))?;
 
-            match reapply {
-                Ok(s) if s.success() => {
-                    tracing::info!(%hostname, %ipv6_block, "re-applied IPv6 address after activation");
-                }
-                Ok(s) => {
-                    tracing::warn!(%hostname, status = %s, "failed to re-apply IPv6 address");
-                }
-                Err(e) => {
-                    tracing::warn!(%hostname, %e, "SSH to re-apply IPv6 address failed");
+            // Stream stdout.
+            if let Some(mut stdout) = child.stdout.take() {
+                let tx2 = tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stdout.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let _ = tx2.send(buf[..n].to_vec()).await;
+                            }
+                        }
+                    }
+                });
+            }
+
+            // Stream stderr.
+            if let Some(mut stderr) = child.stderr.take() {
+                let tx2 = tx.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    loop {
+                        match stderr.read(&mut buf).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let _ = tx2.send(buf[..n].to_vec()).await;
+                            }
+                        }
+                    }
+                });
+            }
+
+            let status = child
+                .wait()
+                .await
+                .map_err(|e| crate::BackendError::other(std::io::Error::other(format!("ssh switch-to-config wait failed: {e}"))))?;
+            let code = status.code().unwrap_or(1) as u32;
+
+            // Step 4: Re-apply the IPv6 address on the inner VM.
+            // switch-to-configuration may reset network interfaces, removing
+            // the address set up during initial boot by nixho-ipv6.sh.
+            if code == 0 {
+                let ipv6_addr = format!("{ipv6_block}/128");
+                let gw_ip = Ipv6Addr::from(u128::from(ipv6_block) + 1);
+                let ipv6_cmd = format!(
+                    "IFACE=$(ip -o link show | grep -v '^[0-9]*: lo' | head -1 | cut -d: -f2 | tr -d ' ') && \
+                     ip link set \"$IFACE\" up 2>/dev/null; \
+                     ip -6 addr add {ipv6_addr} dev \"$IFACE\" 2>/dev/null || true; \
+                     ip -6 route replace default via {gw_ip} dev \"$IFACE\" onlink 2>/dev/null || true"
+                );
+                let reapply = Command::new("ssh")
+                    .args([
+                        "-i", &key_str,
+                        "-o", "StrictHostKeyChecking=no",
+                        "-o", "UserKnownHostsFile=/dev/null",
+                        &format!("root@{ip_str}"),
+                        &ipv6_cmd,
+                    ])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status()
+                    .await;
+                match reapply {
+                    Ok(s) if s.success() => {
+                        tracing::info!(%hostname, %ipv6_block, "re-applied IPv6 address after activation");
+                    }
+                    Ok(s) => tracing::warn!(%hostname, status = %s, "failed to re-apply IPv6 address"),
+                    Err(e) => tracing::warn!(%hostname, %e, "SSH to re-apply IPv6 address failed"),
                 }
             }
-        }
 
-        let msg = format!("nixho: activation completed with exit code {code}\n");
-        output_chunks.push(msg.into_bytes());
+            send!(tx, format!("nixho: activation completed with exit code {code}\n"));
+            Ok(code)
+        });
 
-        Ok((code, output_chunks))
+        Ok(ActivationStream {
+            output: rx,
+            exit_code: handle,
+        })
     }
 
     async fn do_destroy(&self, hostname: &str) -> Result<(), LibvirtError> {

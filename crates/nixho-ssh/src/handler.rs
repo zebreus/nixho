@@ -314,16 +314,24 @@ impl NixhoSshHandler {
             tracing::warn!(%e, "failed to record VM IPv4 in DNS (non-fatal)");
         }
 
-        // Activate: copy closure + switch-to-configuration
-        let (exit_code, output_chunks) = self
+        // Activate: copy closure + switch-to-configuration, streaming output
+        // back to the SSH client as it is produced by the inner VM.
+        let activation = self
             .backend
             .activate(hostname, system_path, result.vm_ipv4, ipv6_block)
             .await?;
 
-        // Send collected output to the SSH channel
-        for chunk in &output_chunks {
-            session.data(channel, chunk.clone().into())?;
+        // Forward output chunks to the SSH channel in real time.
+        let mut output_rx = activation.output;
+        while let Some(chunk) = output_rx.recv().await {
+            session.data(channel, chunk.into())?;
         }
+
+        // Now that all output has been forwarded, collect the exit code.
+        let exit_code = activation
+            .exit_code
+            .await
+            .map_err(|e| HandlerError::Io(std::io::Error::other(format!("activation task panicked: {e}"))))??;
 
         // After successful activation, enable IPv6 forwarding so all future
         // connections (including SSH) go directly to the inner VM.
