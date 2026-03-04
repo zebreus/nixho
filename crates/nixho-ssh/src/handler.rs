@@ -317,12 +317,33 @@ impl NixhoSshHandler {
         // Activate: copy closure + switch-to-configuration
         let (exit_code, output_chunks) = self
             .backend
-            .activate(hostname, system_path, result.vm_ipv4)
+            .activate(hostname, system_path, result.vm_ipv4, ipv6_block)
             .await?;
 
         // Send collected output to the SSH channel
         for chunk in &output_chunks {
             session.data(channel, chunk.clone().into())?;
+        }
+
+        // After successful activation, enable IPv6 forwarding so all future
+        // connections (including SSH) go directly to the inner VM.
+        if exit_code == 0 {
+            if let Err(e) = self.backend.enable_forwarding(hostname, ipv6_block).await {
+                tracing::warn!(%e, %hostname, "failed to enable IPv6 forwarding (non-fatal)");
+                session.data(
+                    channel,
+                    format!("nixho: warning: IPv6 forwarding setup failed: {e}\n")
+                        .as_bytes()
+                        .into(),
+                )?;
+            } else {
+                session.data(
+                    channel,
+                    format!("nixho: IPv6 forwarding enabled for {hostname}\n")
+                        .as_bytes()
+                        .into(),
+                )?;
+            }
         }
 
         session.exit_status_request(channel, exit_code)?;

@@ -47,14 +47,27 @@ pub trait Backend: Send + Sync + 'static {
     ) -> Result<ProvisionResult, BackendError>;
 
     /// Run activation: copy the closure to the inner VM and run
-    /// `switch-to-configuration`. Returns (exit_code, output_chunks).
+    /// `switch-to-configuration`. Re-applies the IPv6 address afterwards
+    /// since switch-to-configuration may reset network interfaces.
+    /// Returns (exit_code, output_chunks).
     async fn activate(
         &self,
         hostname: &str,
         system_path: &str,
         vm_ipv4: std::net::Ipv4Addr,
+        ipv6_block: std::net::Ipv6Addr,
     ) -> Result<(u32, Vec<Vec<u8>>), BackendError>;
 
     /// Destroy (stop + undefine) the VM for a given hostname.
     async fn destroy(&self, hostname: &str) -> Result<(), BackendError>;
+
+    /// Enable IPv6 forwarding for the given hostname's /96 block.
+    ///
+    /// Called after a successful activation so that all future connections
+    /// (including SSH on port 22) go directly to the inner VM.
+    async fn enable_forwarding(
+        &self,
+        hostname: &str,
+        ipv6_block: Ipv6Addr,
+    ) -> Result<(), BackendError>;
 }

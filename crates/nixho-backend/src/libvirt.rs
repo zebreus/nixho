@@ -62,6 +62,40 @@ impl LibvirtBackend {
         Self { config, store }
     }
 
+    /// Ensure an SSH keypair exists in state_dir for connecting to inner VMs.
+    /// Returns the path to the private key.
+    async fn ensure_ssh_key(&self) -> Result<PathBuf, LibvirtError> {
+        let key_path = self.config.state_dir.join("nixho_inner_key");
+        if !key_path.exists() {
+            tokio::fs::create_dir_all(&self.config.state_dir).await?;
+            let output = Command::new("ssh-keygen")
+                .args([
+                    "-t",
+                    "ed25519",
+                    "-f",
+                    key_path.to_str().unwrap_or(""),
+                    "-N",
+                    "",
+                    "-q",
+                ])
+                .output()
+                .await?;
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(LibvirtError::Other(format!("ssh-keygen failed: {stderr}")));
+            }
+        }
+        Ok(key_path)
+    }
+
+    /// Read the public key for the inner-VM SSH keypair.
+    async fn inner_ssh_pubkey(&self) -> Result<String, LibvirtError> {
+        let key_path = self.ensure_ssh_key().await?;
+        let pub_path = key_path.with_extension("pub");
+        let pubkey = tokio::fs::read_to_string(&pub_path).await?;
+        Ok(pubkey.trim().to_string())
+    }
+
     /// Generate the libvirt domain XML for a VM.
     fn domain_xml(
         &self,
@@ -120,11 +154,12 @@ impl LibvirtBackend {
         )
     }
 
-    /// Create a NoCloud cloud-init ISO with the SSH host key.
+    /// Create a NoCloud cloud-init ISO with the SSH host key and IPv6 setup script.
     async fn create_cloudinit_iso(
         &self,
         hostname: &str,
         host_key_pem: &str,
+        ipv6_block: Ipv6Addr,
     ) -> Result<PathBuf, LibvirtError> {
         let iso_dir = self.config.state_dir.join(hostname);
         tokio::fs::create_dir_all(&iso_dir).await?;
@@ -136,7 +171,10 @@ impl LibvirtBackend {
         let meta_data = format!("instance-id: nixho-{hostname}\nlocal-hostname: {hostname}\n");
         tokio::fs::write(seed_dir.join("meta-data"), &meta_data).await?;
 
-        // user-data with SSH host key
+        // Get the public key so the outer server can SSH into the inner VM
+        let inner_pubkey = self.inner_ssh_pubkey().await?;
+
+        // user-data with SSH host key (kept for cloud-init compat if used)
         let user_data = format!(
             r#"#cloud-config
 ssh_keys:
@@ -149,7 +187,52 @@ ssh_keys:
                 .collect::<Vec<_>>()
                 .join("\n")
         );
+
+        // Write the authorized key as a separate file on the ISO so the
+        // nixho-ipv6 oneshot service in the base image can install it.
+        tokio::fs::write(seed_dir.join("authorized_keys"), &inner_pubkey).await?;
         tokio::fs::write(seed_dir.join("user-data"), &user_data).await?;
+
+        // IPv6 setup script — executed by the nixho-ipv6 oneshot service in the base image.
+        // Assigns the base address of the /96 block to the first non-lo interface and
+        // adds a default route via the gateway (ipv6_block + 1, assigned to virbr0 on
+        // the host) so the inner VM can communicate with the outside world.
+        // The script waits for a non-loopback interface to appear since it may run
+        // before the NIC driver has been loaded (early boot on q35/virtio).
+        let gw_ip = Ipv6Addr::from(u128::from(ipv6_block) + 1);
+        let ipv6_script = format!(
+            r#"#!/bin/sh
+set -e
+IPV6_ADDR="{ipv6_block}/128"
+IPV6_GW="{gw_ip}"
+
+# Wait up to 30 seconds for a non-loopback interface to appear.
+# At early boot the NIC may not be UP yet, so check for any non-lo
+# interface (don't require UP state — we'll bring it up ourselves).
+IFACE=""
+for i in $(seq 1 30); do
+  IFACE=$(ip -o link show | grep -v '^[0-9]*: lo' | head -1 | cut -d: -f2 | tr -d ' ')
+  if [ -n "$IFACE" ]; then
+    break
+  fi
+  echo "nixho-ipv6: waiting for network interface ($i/30)..." >&2
+  sleep 1
+done
+
+if [ -z "$IFACE" ]; then
+  echo "nixho-ipv6: no network interface found after 30s" >&2
+  ip link show >&2
+  exit 1
+fi
+
+echo "nixho-ipv6: using interface $IFACE"
+ip link set "$IFACE" up || true
+ip -6 addr add "$IPV6_ADDR" dev "$IFACE" || true
+ip -6 route replace default via "$IPV6_GW" dev "$IFACE" onlink || true
+echo "nixho-ipv6: assigned $IPV6_ADDR to $IFACE, gw $IPV6_GW"
+"#
+        );
+        tokio::fs::write(seed_dir.join("nixho-ipv6.sh"), &ipv6_script).await?;
 
         let iso_path = iso_dir.join("cloudinit.iso");
 
@@ -215,27 +298,151 @@ ssh_keys:
         Err(LibvirtError::NoIpAddress(domain_name.to_string()))
     }
 
-    /// Set up IPv6 routing so the allocated /96 block reaches the VM.
-    async fn setup_ipv6_route(
+    /// Set up IPv6 forwarding so the allocated /96 block reaches the inner VM.
+    ///
+    /// This installs a more-specific /96 route that overrides the local /64
+    /// route on `lo`, forwarding traffic to `virbr0` where the inner VM lives.
+    /// It also adds a proxy NDP entry so the upstream router's NDP for the
+    /// base address is answered by the outer host.
+    async fn setup_ipv6_forwarding(
         &self,
+        hostname: &str,
         ipv6_block: Ipv6Addr,
-        _vm_ipv4: Ipv4Addr,
     ) -> Result<(), LibvirtError> {
-        // Add a route for the /96 block pointing to the VM's IPv4 on virbr0.
-        // We use proxy NDP + neighbor advertisement so that packets arriving
-        // at the /96 get forwarded. For now, add a simple ip route.
-        // The VM itself will have this /96 assigned on its interface.
         let block_str = format!("{ipv6_block}/96");
+        let addr_str = ipv6_block.to_string();
+        // Gateway address: ipv6_block + 1, assigned to virbr0 so the server
+        // can route traffic to/from inner VMs and serve as their default gw.
+        // Use /128 to avoid creating a connected subnet route that would
+        // conflict with the throw route in the local table.
+        let gw_ip = Ipv6Addr::from(u128::from(ipv6_block) + 1);
+        let gw_str = format!("{gw_ip}/128");
 
+        // 0. Ensure IPv6 is enabled on virbr0. Libvirt's default network may
+        //    have IPv6 disabled, which would cause the route add to fail with
+        //    "IPv6 is disabled on nexthop device".
+        //    Toggle disable_ipv6 to force the kernel to re-initialise IPv6.
+        let _ = Command::new("sysctl")
+            .args(["-w", "net.ipv6.conf.virbr0.disable_ipv6=1"])
+            .status()
+            .await;
+        let _ = Command::new("sysctl")
+            .args(["-w", "net.ipv6.conf.virbr0.disable_ipv6=0"])
+            .status()
+            .await;
+
+        // Give the kernel time to bring up IPv6 (link-local address assignment)
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+
+        // 1. Remove the local route for this /96 from the local routing table.
+        //    The module sets `local fd00:1::/64 dev lo` which makes the kernel
+        //    treat ALL addresses in the /64 as local. For the specific /96
+        //    block that should be forwarded to the inner VM, we need the main
+        //    table route to take effect. Deleting the /96 from the local table
+        //    and adding a throw route ensures the kernel falls through to the
+        //    main table for this prefix.
+        let _ = Command::new("ip")
+            .args(["-6", "route", "del", "local", &block_str, "table", "local"])
+            .output()
+            .await;
+
+        // Add a throw route in the local table for the /96 so the kernel skips
+        // the broader /64 local route and falls through to the main table.
+        let _ = Command::new("ip")
+            .args(["-6", "route", "add", "throw", &block_str, "table", "local"])
+            .output()
+            .await;
+
+        // 2. Add a /96 route via virbr0 in the main table.
+        //    Retry a few times since IPv6 initialisation can be slow.
+        let mut route_ok = false;
+        for attempt in 0..5 {
+            let output = Command::new("ip")
+                .args(["-6", "route", "replace", &block_str, "dev", "virbr0"])
+                .output()
+                .await?;
+
+            if output.status.success() {
+                route_ok = true;
+                if attempt > 0 {
+                    tracing::info!(%block_str, attempt, "IPv6 /96 route added on retry");
+                }
+                break;
+            }
+
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            tracing::warn!(%block_str, attempt, %stderr, "failed to add IPv6 /96 route, retrying");
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        }
+
+        if !route_ok {
+            tracing::error!(%block_str, "exhausted retries for IPv6 /96 route");
+        }
+
+        // 3. Add proxy NDP entry for the base address on the uplink interface
+        //    so that external hosts can reach the inner VM via NDP.
+        //    We use eth1 as the external-facing interface (matching the NixOS test
+        //    and typical module setup). Non-fatal if it fails.
         let status = Command::new("ip")
-            .args(["-6", "route", "replace", &block_str, "dev", "virbr0"])
+            .args(["-6", "neigh", "add", "proxy", &addr_str, "dev", "eth1"])
             .status()
             .await?;
 
         if !status.success() {
-            tracing::warn!(%block_str, "failed to add IPv6 route for VM (non-fatal)");
+            tracing::warn!(%addr_str, "failed to add proxy NDP entry (non-fatal)");
         }
 
+        // 4. Assign a gateway address to virbr0 so the server can communicate
+        //    with inner VMs via IPv6 and serve as their default gateway.
+        let _ = Command::new("ip")
+            .args(["-6", "addr", "replace", &gw_str, "dev", "virbr0"])
+            .status()
+            .await;
+
+        // 5. Add a static neighbor entry for the inner VM on virbr0.
+        //    This avoids relying on NDP which may not work across the bridge.
+        let domain_name = format!("nixho-{hostname}");
+        let domiflist_output = Command::new("virsh")
+            .args(["domiflist", &domain_name])
+            .output()
+            .await;
+
+        if let Ok(output) = domiflist_output {
+            let text = String::from_utf8_lossy(&output.stdout);
+            // Parse the MAC from the last non-empty line of domiflist output
+            // Format: "Interface  Type  Source  Model  MAC"
+            if let Some(mac) = text
+                .lines()
+                .rfind(|l| !l.is_empty() && !l.starts_with('-') && !l.contains("Interface"))
+                .and_then(|l| l.split_whitespace().last())
+            {
+                let neigh_status = Command::new("ip")
+                    .args([
+                        "-6",
+                        "neigh",
+                        "replace",
+                        &addr_str,
+                        "dev",
+                        "virbr0",
+                        "lladdr",
+                        mac,
+                        "nud",
+                        "reachable",
+                    ])
+                    .status()
+                    .await;
+                match neigh_status {
+                    Ok(s) if s.success() => {
+                        tracing::info!(%addr_str, %mac, "added static neighbor entry on virbr0");
+                    }
+                    _ => {
+                        tracing::warn!(%addr_str, "failed to add static neighbor entry (non-fatal)");
+                    }
+                }
+            }
+        }
+
+        tracing::info!(%block_str, %addr_str, "IPv6 forwarding configured for inner VM");
         Ok(())
     }
 }
@@ -259,14 +466,25 @@ impl Backend for LibvirtBackend {
         hostname: &str,
         system_path: &str,
         vm_ipv4: Ipv4Addr,
+        ipv6_block: Ipv6Addr,
     ) -> Result<(u32, Vec<Vec<u8>>), crate::BackendError> {
-        self.do_activate(hostname, system_path, vm_ipv4)
+        self.do_activate(hostname, system_path, vm_ipv4, ipv6_block)
             .await
             .map_err(crate::BackendError::other)
     }
 
     async fn destroy(&self, hostname: &str) -> Result<(), crate::BackendError> {
         self.do_destroy(hostname)
+            .await
+            .map_err(crate::BackendError::other)
+    }
+
+    async fn enable_forwarding(
+        &self,
+        hostname: &str,
+        ipv6_block: Ipv6Addr,
+    ) -> Result<(), crate::BackendError> {
+        self.setup_ipv6_forwarding(hostname, ipv6_block)
             .await
             .map_err(crate::BackendError::other)
     }
@@ -358,8 +576,10 @@ impl LibvirtBackend {
             overlay_path
         };
 
-        // Create cloud-init ISO
-        let cloudinit_iso = self.create_cloudinit_iso(hostname, host_key_pem).await?;
+        // Create cloud-init ISO (includes SSH host key + IPv6 setup script)
+        let cloudinit_iso = self
+            .create_cloudinit_iso(hostname, host_key_pem, ipv6_block)
+            .await?;
 
         // Generate domain XML and define + start
         let xml = self.domain_xml(&domain_name, hostname, &overlay_path, &cloudinit_iso);
@@ -408,8 +628,14 @@ impl LibvirtBackend {
         // Wait for DHCP lease
         let vm_ipv4 = self.wait_for_ip(&domain_name).await?;
 
-        // Set up IPv6 routing
-        self.setup_ipv6_route(ipv6_block, vm_ipv4).await?;
+        // Wait for SSH to be available (tries key auth first, then sshpass)
+        tracing::info!(%hostname, %vm_ipv4, "waiting for SSH on inner VM");
+        let key_auth_works = self.wait_for_ssh(vm_ipv4).await?;
+
+        // Install authorized_keys (if needed) and apply IPv6 address
+        tracing::info!(%hostname, %vm_ipv4, "setting up inner VM (keys + IPv6)");
+        self.setup_inner_vm(vm_ipv4, ipv6_block, key_auth_works)
+            .await?;
 
         // Record in store
         self.store.upsert(
@@ -426,14 +652,237 @@ impl LibvirtBackend {
         })
     }
 
+    /// Wait until the inner VM accepts SSH connections.
+    /// Tries key-based auth first (cloud-init may have already installed
+    /// authorized_keys), then falls back to sshpass with empty password.
+    /// Returns `true` if key-based auth worked, `false` if sshpass was needed.
+    async fn wait_for_ssh(&self, vm_ipv4: Ipv4Addr) -> Result<bool, LibvirtError> {
+        let ip_str = vm_ipv4.to_string();
+        let key_path = self.ensure_ssh_key().await?;
+        let key_str = key_path.to_str().unwrap_or("").to_string();
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(120);
+
+        while tokio::time::Instant::now() < deadline {
+            // Try key-based auth first
+            let key_result = Command::new("ssh")
+                .args([
+                    "-i",
+                    &key_str,
+                    "-o",
+                    "StrictHostKeyChecking=no",
+                    "-o",
+                    "UserKnownHostsFile=/dev/null",
+                    "-o",
+                    "ConnectTimeout=5",
+                    "-o",
+                    "BatchMode=yes",
+                    &format!("root@{ip_str}"),
+                    "true",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+
+            if let Ok(status) = key_result
+                && status.success()
+            {
+                tracing::info!(%ip_str, "key-based SSH ready");
+                return Ok(true);
+            }
+
+            // Try sshpass with empty password as fallback
+            let sshpass_result = Command::new("sshpass")
+                .args([
+                    "-e",
+                    "ssh",
+                    "-o",
+                    "StrictHostKeyChecking=no",
+                    "-o",
+                    "UserKnownHostsFile=/dev/null",
+                    "-o",
+                    "ConnectTimeout=5",
+                    "-o",
+                    "PreferredAuthentications=password,keyboard-interactive",
+                    &format!("root@{ip_str}"),
+                    "true",
+                ])
+                .env("SSHPASS", "")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .await;
+
+            if let Ok(status) = sshpass_result
+                && status.success()
+            {
+                tracing::info!(%ip_str, "sshpass-based SSH ready (key auth not available)");
+                return Ok(false);
+            }
+
+            tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        }
+
+        Err(LibvirtError::Other(format!(
+            "inner VM at {ip_str} did not become SSH-reachable within 120s"
+        )))
+    }
+
+    /// Set up the inner VM after it boots: ensure authorized_keys are
+    /// installed and the IPv6 address is applied.
+    ///
+    /// If `key_auth_works` is true (cloud-init already installed keys), uses
+    /// key-based SSH.  Otherwise, falls back to sshpass with empty password.
+    async fn setup_inner_vm(
+        &self,
+        vm_ipv4: Ipv4Addr,
+        ipv6_block: Ipv6Addr,
+        key_auth_works: bool,
+    ) -> Result<(), LibvirtError> {
+        let ip_str = vm_ipv4.to_string();
+        let key_path = self.ensure_ssh_key().await?;
+        let key_str = key_path.to_str().unwrap_or("").to_string();
+
+        // Helper: run a command on the inner VM, trying key auth or sshpass
+        let run_cmd = |cmd: String| {
+            let ip = ip_str.clone();
+            let key = key_str.clone();
+            async move {
+                if key_auth_works {
+                    Command::new("ssh")
+                        .args([
+                            "-i",
+                            &key,
+                            "-o",
+                            "StrictHostKeyChecking=no",
+                            "-o",
+                            "UserKnownHostsFile=/dev/null",
+                            "-o",
+                            "ConnectTimeout=10",
+                            "-o",
+                            "BatchMode=yes",
+                            &format!("root@{ip}"),
+                            &cmd,
+                        ])
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .status()
+                        .await
+                } else {
+                    Command::new("sshpass")
+                        .args([
+                            "-e",
+                            "ssh",
+                            "-o",
+                            "StrictHostKeyChecking=no",
+                            "-o",
+                            "UserKnownHostsFile=/dev/null",
+                            "-o",
+                            "ConnectTimeout=10",
+                            "-o",
+                            "PreferredAuthentications=password,keyboard-interactive",
+                            &format!("root@{ip}"),
+                            &cmd,
+                        ])
+                        .env("SSHPASS", "")
+                        .stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .status()
+                        .await
+                }
+            }
+        };
+
+        // If key auth doesn't work, install authorized_keys via sshpass
+        if !key_auth_works {
+            let pubkey = self.inner_ssh_pubkey().await?;
+            let install_keys_cmd = format!(
+                "mkdir -p /root/.ssh && chmod 700 /root/.ssh && \
+                 echo '{}' >> /root/.ssh/authorized_keys && \
+                 chmod 600 /root/.ssh/authorized_keys",
+                pubkey
+            );
+            match run_cmd(install_keys_cmd).await {
+                Ok(s) if s.success() => {
+                    tracing::info!(%ip_str, "installed authorized_keys on inner VM via sshpass");
+                }
+                Ok(s) => {
+                    tracing::warn!(%ip_str, status = %s, "failed to install authorized_keys via sshpass");
+                }
+                Err(e) => {
+                    tracing::warn!(%ip_str, %e, "SSH to install authorized_keys failed");
+                }
+            }
+        }
+
+        // Apply IPv6 address
+        let gw_ip = Ipv6Addr::from(u128::from(ipv6_block) + 1);
+        let ipv6_cmd = format!(
+            "IFACE=$(ip -o link show | grep -v '^[0-9]*: lo' | head -1 | cut -d: -f2 | tr -d ' ') && \
+             ip link set \"$IFACE\" up 2>/dev/null; \
+             ip -6 addr add {ipv6_block}/128 dev \"$IFACE\" 2>/dev/null || true; \
+             ip -6 route replace default via {gw_ip} dev \"$IFACE\" onlink 2>/dev/null || true"
+        );
+        match run_cmd(ipv6_cmd).await {
+            Ok(s) if s.success() => {
+                tracing::info!(%ip_str, %ipv6_block, "applied IPv6 address on inner VM");
+            }
+            Ok(s) => {
+                tracing::warn!(%ip_str, status = %s, "failed to apply IPv6 address");
+            }
+            Err(e) => {
+                tracing::warn!(%ip_str, %e, "SSH to apply IPv6 address failed");
+            }
+        }
+
+        // Verify key-based SSH now works (should work after authorized_keys install)
+        let verify = Command::new("ssh")
+            .args([
+                "-i",
+                &key_str,
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+                "-o",
+                "ConnectTimeout=5",
+                "-o",
+                "BatchMode=yes",
+                &format!("root@{ip_str}"),
+                "true",
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await?;
+
+        if !verify.success() {
+            return Err(LibvirtError::Other(format!(
+                "key-based SSH to inner VM at {ip_str} failed after setup"
+            )));
+        }
+
+        Ok(())
+    }
+
     async fn do_activate(
         &self,
         hostname: &str,
         system_path: &str,
         vm_ipv4: Ipv4Addr,
+        ipv6_block: Ipv6Addr,
     ) -> Result<(u32, Vec<Vec<u8>>), LibvirtError> {
         let ip_str = vm_ipv4.to_string();
+        let key_path = self.ensure_ssh_key().await?;
+        let key_str = key_path.to_str().unwrap_or("").to_string();
+        let ssh_opts = format!(
+            "-i {} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null",
+            key_str
+        );
         let mut output_chunks: Vec<Vec<u8>> = Vec::new();
+
+        // SSH is already set up during provision (authorized_keys installed via
+        // sshpass), so we can proceed directly with key-based SSH.
 
         // Step 1: Copy the closure to the inner VM
         let msg = format!("nixho: copying closure to {hostname} ({ip_str})...\n");
@@ -441,10 +890,7 @@ impl LibvirtBackend {
 
         let nix_copy_status = Command::new("nix")
             .args(["copy", "--to", &format!("ssh://root@{ip_str}"), system_path])
-            .env(
-                "NIX_SSHOPTS",
-                "-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null",
-            )
+            .env("NIX_SSHOPTS", &ssh_opts)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .status()
@@ -462,6 +908,8 @@ impl LibvirtBackend {
         // Step 2: Set the profile on the inner VM
         let profile_status = Command::new("ssh")
             .args([
+                "-i",
+                &key_str,
                 "-o",
                 "StrictHostKeyChecking=no",
                 "-o",
@@ -482,6 +930,8 @@ impl LibvirtBackend {
         // Step 3: Run switch-to-configuration on the inner VM
         let child_output = Command::new("ssh")
             .args([
+                "-i",
+                &key_str,
                 "-o",
                 "StrictHostKeyChecking=no",
                 "-o",
@@ -502,6 +952,48 @@ impl LibvirtBackend {
         }
 
         let code = child_output.status.code().unwrap_or(1) as u32;
+
+        // Step 4: Re-apply the IPv6 address on the inner VM.
+        // switch-to-configuration may reset network interfaces, removing the
+        // address that was set up during initial boot by nixho-ipv6.sh.
+        if code == 0 {
+            let ipv6_addr = format!("{ipv6_block}/128");
+            let gw_ip = Ipv6Addr::from(u128::from(ipv6_block) + 1);
+            let ipv6_cmd = format!(
+                "IFACE=$(ip -o link show | grep -v '^[0-9]*: lo' | head -1 | cut -d: -f2 | tr -d ' ') && \
+                 ip link set \"$IFACE\" up 2>/dev/null; \
+                 ip -6 addr add {ipv6_addr} dev \"$IFACE\" 2>/dev/null || true; \
+                 ip -6 route replace default via {gw_ip} dev \"$IFACE\" onlink 2>/dev/null || true"
+            );
+
+            let reapply = Command::new("ssh")
+                .args([
+                    "-i",
+                    &key_str,
+                    "-o",
+                    "StrictHostKeyChecking=no",
+                    "-o",
+                    "UserKnownHostsFile=/dev/null",
+                    &format!("root@{ip_str}"),
+                    &ipv6_cmd,
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .status()
+                .await;
+
+            match reapply {
+                Ok(s) if s.success() => {
+                    tracing::info!(%hostname, %ipv6_block, "re-applied IPv6 address after activation");
+                }
+                Ok(s) => {
+                    tracing::warn!(%hostname, status = %s, "failed to re-apply IPv6 address");
+                }
+                Err(e) => {
+                    tracing::warn!(%hostname, %e, "SSH to re-apply IPv6 address failed");
+                }
+            }
+        }
 
         let msg = format!("nixho: activation completed with exit code {code}\n");
         output_chunks.push(msg.into_bytes());

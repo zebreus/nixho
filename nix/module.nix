@@ -82,16 +82,33 @@ in {
       nss.enable = true;
     };
 
+    # Enable IPv6 forwarding and proxy NDP when VM provisioning is active.
+    # This allows the outer host to forward traffic for allocated /96 blocks
+    # to inner VMs on virbr0.
+    # Also ensure IPv6 is not disabled by default on new interfaces (like virbr0),
+    # which the kernel might create with IPv6 disabled.
+    boot.kernel.sysctl = lib.mkIf (cfg.baseImage != null) {
+      "net.ipv6.conf.all.forwarding" = 1;
+      "net.ipv6.conf.all.proxy_ndp" = 1;
+      "net.ipv6.conf.default.disable_ipv6" = 0;
+    };
+
     systemd.services.nixho = {
       description = "nixho DNS and SSH server";
       wantedBy = ["multi-user.target"];
       after = ["network.target"] ++ lib.optionals (cfg.baseImage != null) ["libvirtd.service"];
       requires = lib.optionals (cfg.baseImage != null) ["libvirtd.service"];
 
-      # Ensure the libvirt default NAT network is running
+      # Ensure the libvirt default NAT network is running and has IPv6 enabled
       preStart = lib.mkIf (cfg.baseImage != null) ''
         ${pkgs.libvirt}/bin/virsh net-start default 2>/dev/null || true
         ${pkgs.libvirt}/bin/virsh net-autostart default 2>/dev/null || true
+        # Ensure IPv6 is enabled on virbr0 (libvirt may create it with IPv6 disabled).
+        # Toggle disable_ipv6 to force the kernel to re-initialise the IPv6 stack
+        # on the interface (a single 0-write may not suffice if IPv6 was never active).
+        ${pkgs.procps}/bin/sysctl -w net.ipv6.conf.virbr0.disable_ipv6=1 2>/dev/null || true
+        ${pkgs.procps}/bin/sysctl -w net.ipv6.conf.virbr0.disable_ipv6=0 2>/dev/null || true
+        sleep 1
       '';
 
       environment = {
@@ -109,7 +126,7 @@ in {
         NIXHO_BASE_IMAGE = "${toString cfg.baseImage}/nixos.qcow2";
       };
 
-      path = lib.optionals (cfg.baseImage != null) [pkgs.qemu pkgs.libvirt pkgs.cdrkit pkgs.openssh pkgs.nix pkgs.iproute2];
+      path = lib.optionals (cfg.baseImage != null) [pkgs.qemu pkgs.libvirt pkgs.cdrkit pkgs.openssh pkgs.nix pkgs.iproute2 pkgs.procps pkgs.iptables pkgs.sshpass];
 
       serviceConfig = {
         ExecStart = "${pkgs.nixho}/bin/nixho";
@@ -121,6 +138,19 @@ in {
     networking.firewall = {
       allowedUDPPorts = [cfg.dnsPort];
       allowedTCPPorts = [cfg.dnsPort cfg.sshPort];
+    } // lib.optionalAttrs (cfg.baseImage != null) {
+      # Trust virbr0 so inner VMs can communicate freely (DHCP, SSH, etc.)
+      trustedInterfaces = ["virbr0"];
+      # Allow forwarded IPv6 traffic between the uplink and virbr0.
+      # Without this, the default NixOS firewall drops forwarded packets.
+      extraCommands = ''
+        ip6tables -I FORWARD -o virbr0 -j ACCEPT 2>/dev/null || true
+        ip6tables -I FORWARD -i virbr0 -j ACCEPT 2>/dev/null || true
+      '';
+      extraStopCommands = ''
+        ip6tables -D FORWARD -o virbr0 -j ACCEPT 2>/dev/null || true
+        ip6tables -D FORWARD -i virbr0 -j ACCEPT 2>/dev/null || true
+      '';
     };
   };
 }
