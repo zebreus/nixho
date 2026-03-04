@@ -6,6 +6,7 @@ pub mod store;
 use std::net::{IpAddr, Ipv6Addr};
 use std::sync::Arc;
 
+use nixho_backend::Backend;
 use nixho_config::SshConfig;
 use nixho_dns::DnsStore;
 use russh::MethodKind;
@@ -21,6 +22,8 @@ pub struct SshService {
     deployment_store: DeploymentStore,
     dns_store: DnsStore,
     config: SshConfig,
+    backend: Arc<dyn Backend>,
+    base_image: String,
 }
 
 impl SshService {
@@ -28,6 +31,8 @@ impl SshService {
         db: nixho_store::Db,
         dns_store: DnsStore,
         config: SshConfig,
+        backend: Arc<dyn Backend>,
+        base_image: String,
     ) -> Result<Self, store::SshStoreError> {
         let ssh_store = SshStore::new(db.clone())?;
         let deployment_store = DeploymentStore::new(db)?;
@@ -36,6 +41,8 @@ impl SshService {
             deployment_store,
             dns_store,
             config,
+            backend,
+            base_image,
         })
     }
 
@@ -72,6 +79,9 @@ impl SshService {
                 hostname,
                 self.ssh_store.clone(),
                 self.deployment_store.clone(),
+                self.dns_store.clone(),
+                self.backend.clone(),
+                self.base_image.clone(),
             );
 
             tokio::spawn(async move {

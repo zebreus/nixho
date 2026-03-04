@@ -29,6 +29,10 @@ pub const NIXHO_IPV4_NAME: &str = "NIXHO_IPV4_NAME";
 pub const NIXHO_IPV4_ADDR: &str = "NIXHO_IPV4_ADDR";
 pub const NIXHO_SSH_LISTEN: &str = "NIXHO_SSH_LISTEN";
 pub const NIXHO_SSH_PORT: &str = "NIXHO_SSH_PORT";
+pub const NIXHO_LIBVIRT_URI: &str = "NIXHO_LIBVIRT_URI";
+pub const NIXHO_BASE_IMAGE: &str = "NIXHO_BASE_IMAGE";
+pub const NIXHO_VM_MEMORY_KIB: &str = "NIXHO_VM_MEMORY_KIB";
+pub const NIXHO_VM_VCPUS: &str = "NIXHO_VM_VCPUS";
 
 // --- IPv6 prefix with CIDR length ---
 
@@ -95,6 +99,17 @@ pub struct SshConfig {
     pub listen: SocketAddr,
 }
 
+// --- Backend configuration ---
+
+#[derive(Debug, Clone)]
+pub struct BackendConfig {
+    pub libvirt_uri: String,
+    pub base_image: std::path::PathBuf,
+    pub state_dir: std::path::PathBuf,
+    pub memory_kib: u64,
+    pub vcpus: u32,
+}
+
 // --- Top-level commands ---
 
 #[derive(Debug, Clone)]
@@ -111,6 +126,7 @@ pub struct Config {
     pub db_path: PathBuf,
     pub dns: DnsConfig,
     pub ssh: SshConfig,
+    pub backend: BackendConfig,
 }
 
 impl Config {
@@ -169,6 +185,34 @@ impl Config {
 
         let ssh = SshConfig { listen: ssh_listen };
 
+        let libvirt_uri = env_or(NIXHO_LIBVIRT_URI, "qemu:///system");
+        let base_image = PathBuf::from(env_or(NIXHO_BASE_IMAGE, "/var/lib/nixho/base.qcow2"));
+        let state_dir = PathBuf::from(format!(
+            "{}/vms",
+            env_or(NIXHO_DB, "./nixho.db").trim_end_matches(".db")
+        ));
+        let vm_memory_kib: u64 = env_or(NIXHO_VM_MEMORY_KIB, "1048576")
+            .parse()
+            .map_err(|e| ConfigError::InvalidValue {
+                var: NIXHO_VM_MEMORY_KIB,
+                reason: format!("{e}"),
+            })?;
+        let vm_vcpus: u32 =
+            env_or(NIXHO_VM_VCPUS, "1")
+                .parse()
+                .map_err(|e| ConfigError::InvalidValue {
+                    var: NIXHO_VM_VCPUS,
+                    reason: format!("{e}"),
+                })?;
+
+        let backend = BackendConfig {
+            libvirt_uri,
+            base_image,
+            state_dir,
+            memory_kib: vm_memory_kib,
+            vcpus: vm_vcpus,
+        };
+
         let command = match command_str.as_str() {
             "serve" => Command::Serve,
             "set-ipv4" => {
@@ -193,6 +237,7 @@ impl Config {
             db_path,
             dns,
             ssh,
+            backend,
         })
     }
 }

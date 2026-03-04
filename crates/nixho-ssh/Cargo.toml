@@ -7,6 +7,7 @@ edition.workspace = true
 nixho-store = { path = "../nixho-store" }
 nixho-dns = { path = "../nixho-dns" }
 nixho-config = { path = "../nixho-config" }
+nixho-backend = { path = "../nixho-backend" }
 russh = { workspace = true }
 async-trait = { workspace = true }
 rusqlite = { workspace = true }

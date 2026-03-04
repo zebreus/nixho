@@ -8,6 +8,7 @@ nixho-store = { path = "../nixho-store" }
 nixho-dns = { path = "../nixho-dns" }
 nixho-ssh = { path = "../nixho-ssh" }
 nixho-config = { path = "../nixho-config" }
+nixho-backend = { path = "../nixho-backend" }
 clap = { workspace = true }
 tokio = { workspace = true }
 tracing = { workspace = true }

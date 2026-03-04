@@ -19,6 +19,10 @@ ENVIRONMENT VARIABLES:
   NIXHO_DNS_PORT      DNS port [default: 53]
   NIXHO_SSH_LISTEN    SSH listen address [default: ::]
   NIXHO_SSH_PORT      SSH port [default: 22]
+  NIXHO_LIBVIRT_URI   Libvirt connection URI [default: qemu:///system]
+  NIXHO_BASE_IMAGE    Path to base NixOS qcow2 image [default: /var/lib/nixho/base.qcow2]
+  NIXHO_VM_MEMORY_KIB VM memory in KiB [default: 1048576]
+  NIXHO_VM_VCPUS      VM vCPU count [default: 1]
   NIXHO_IPV4_NAME     Name to assign IPv4 to (required for set-ipv4)
   NIXHO_IPV4_ADDR     IPv4 address to assign (required for set-ipv4)"
 )]
@@ -42,8 +46,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match config.command {
         Command::Serve => {
             let dns_service = nixho_dns::DnsService::new(db.clone(), config.dns)?;
-            let ssh_service =
-                nixho_ssh::SshService::new(db, dns_service.store().clone(), config.ssh)?;
+
+            // Create the libvirt backend
+            let backend_config = nixho_backend::libvirt::LibvirtConfig {
+                uri: config.backend.libvirt_uri,
+                base_image: config.backend.base_image.clone(),
+                state_dir: config.backend.state_dir,
+                memory_kib: config.backend.memory_kib,
+                vcpus: config.backend.vcpus,
+            };
+            let backend_store = nixho_backend::store::BackendStore::new(db.clone())?;
+            let backend = std::sync::Arc::new(nixho_backend::libvirt::LibvirtBackend::new(
+                backend_config,
+                backend_store,
+            ));
+
+            let ssh_service = nixho_ssh::SshService::new(
+                db,
+                dns_service.store().clone(),
+                config.ssh,
+                backend,
+                config.backend.base_image.display().to_string(),
+            )?;
 
             tokio::try_join!(dns_service.serve(), ssh_service.serve())?;
             Ok(())

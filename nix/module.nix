@@ -49,13 +49,50 @@ in {
       default = "/var/lib/nixho";
       description = "Directory for the nixho SQLite database.";
     };
+
+    libvirtUri = lib.mkOption {
+      type = lib.types.str;
+      default = "qemu:///system";
+      description = "Libvirt connection URI.";
+    };
+
+    baseImage = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = "Path to the base NixOS qcow2 image for VM provisioning.";
+    };
+
+    vmMemoryKiB = lib.mkOption {
+      type = lib.types.int;
+      default = 1048576;
+      description = "Memory for each provisioned VM in KiB (default: 1 GiB).";
+    };
+
+    vmVcpus = lib.mkOption {
+      type = lib.types.int;
+      default = 1;
+      description = "Number of vCPUs for each provisioned VM.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
+    virtualisation.libvirtd = lib.mkIf (cfg.baseImage != null) {
+      enable = true;
+      onShutdown = "shutdown";
+      nss.enable = true;
+    };
+
     systemd.services.nixho = {
       description = "nixho DNS and SSH server";
       wantedBy = ["multi-user.target"];
-      after = ["network.target"];
+      after = ["network.target"] ++ lib.optionals (cfg.baseImage != null) ["libvirtd.service"];
+      requires = lib.optionals (cfg.baseImage != null) ["libvirtd.service"];
+
+      # Ensure the libvirt default NAT network is running
+      preStart = lib.mkIf (cfg.baseImage != null) ''
+        ${pkgs.libvirt}/bin/virsh net-start default 2>/dev/null || true
+        ${pkgs.libvirt}/bin/virsh net-autostart default 2>/dev/null || true
+      '';
 
       environment = {
         NIXHO_DB = "${cfg.dataDir}/nixho.db";
@@ -65,7 +102,14 @@ in {
         NIXHO_DNS_PORT = toString cfg.dnsPort;
         NIXHO_SSH_LISTEN = cfg.sshListenAddress;
         NIXHO_SSH_PORT = toString cfg.sshPort;
+        NIXHO_LIBVIRT_URI = cfg.libvirtUri;
+        NIXHO_VM_MEMORY_KIB = toString cfg.vmMemoryKiB;
+        NIXHO_VM_VCPUS = toString cfg.vmVcpus;
+      } // lib.optionalAttrs (cfg.baseImage != null) {
+        NIXHO_BASE_IMAGE = "${toString cfg.baseImage}/nixos.qcow2";
       };
+
+      path = lib.optionals (cfg.baseImage != null) [pkgs.qemu pkgs.libvirt pkgs.cdrkit pkgs.openssh pkgs.nix pkgs.iproute2];
 
       serviceConfig = {
         ExecStart = "${pkgs.nixho}/bin/nixho";

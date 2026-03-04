@@ -8,6 +8,11 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
 
+use ssh_key::LineEnding;
+
+use nixho_backend::Backend;
+use nixho_dns::DnsStore;
+
 use crate::command::{self, ExecCommand};
 use crate::deployments::DeploymentStore;
 use crate::store::SshStore;
@@ -18,6 +23,9 @@ pub struct NixhoSshHandler {
     hostname: Option<String>,
     ssh_store: SshStore,
     deployment_store: DeploymentStore,
+    dns_store: DnsStore,
+    backend: Arc<dyn Backend>,
+    base_image: String,
     /// Tracks spawned child processes per channel so `data` can forward stdin.
     children: Arc<Mutex<std::collections::HashMap<ChannelId, tokio::process::Child>>>,
 }
@@ -27,11 +35,17 @@ impl NixhoSshHandler {
         hostname: Option<String>,
         ssh_store: SshStore,
         deployment_store: DeploymentStore,
+        dns_store: DnsStore,
+        backend: Arc<dyn Backend>,
+        base_image: String,
     ) -> Self {
         Self {
             hostname,
             ssh_store,
             deployment_store,
+            dns_store,
+            backend,
+            base_image,
             children: Arc::new(Mutex::new(std::collections::HashMap::new())),
         }
     }
@@ -45,6 +59,10 @@ pub enum HandlerError {
     Russh(#[from] russh::Error),
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
+    #[error("backend error: {0}")]
+    Backend(#[from] nixho_backend::BackendError),
+    #[error("dns error: {0}")]
+    Dns(#[from] nixho_dns::DnsStoreError),
 }
 
 impl Handler for NixhoSshHandler {
@@ -219,8 +237,95 @@ impl NixhoSshHandler {
     ) -> Result<(), HandlerError> {
         tracing::info!(%hostname, %action, ?system_path, "activation intercepted");
         session.channel_success(channel)?;
-        session.data(channel, "Hello nixho\n".as_bytes().into())?;
-        session.exit_status_request(channel, 0)?;
+
+        let Some(system_path) = system_path else {
+            session.extended_data(
+                channel,
+                1,
+                "nixho: no system path found in activation command\n"
+                    .as_bytes()
+                    .into(),
+            )?;
+            session.exit_status_request(channel, 1)?;
+            session.close(channel)?;
+            return Ok(());
+        };
+
+        match self
+            .do_activation(channel, hostname, system_path, session)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                tracing::error!(%hostname, %e, "activation failed");
+                let msg = format!("nixho: activation error: {e}\n");
+                // Try to send the error to the client; ignore failures
+                // (channel may already be closed).
+                let _ = session.extended_data(channel, 1, msg.as_bytes().into());
+                let _ = session.exit_status_request(channel, 1);
+                let _ = session.close(channel);
+                Ok(())
+            }
+        }
+    }
+
+    async fn do_activation(
+        &self,
+        channel: ChannelId,
+        hostname: &str,
+        system_path: &str,
+        session: &mut Session,
+    ) -> Result<(), HandlerError> {
+        // Look up the IPv6 block for this hostname from DNS
+        let record = self.dns_store.get_or_allocate(hostname)?;
+        let ipv6_block = record.ipv6_addr;
+
+        // Get the SSH host key PEM for this hostname
+        let host_key = self.ssh_store.get_or_create_host_key(hostname)?;
+        let host_key_pem = host_key
+            .to_openssh(LineEnding::LF)
+            .map_err(|e| HandlerError::Io(std::io::Error::other(format!("key encode: {e}"))))?
+            .to_string();
+
+        // Provision (or reuse) the VM
+        session.data(
+            channel,
+            format!("nixho: provisioning VM for {hostname}...\n")
+                .as_bytes()
+                .into(),
+        )?;
+        let result = self
+            .backend
+            .provision(hostname, ipv6_block, &host_key_pem, &self.base_image)
+            .await?;
+
+        session.data(
+            channel,
+            format!(
+                "nixho: VM ready at {} (domain {})\n",
+                result.vm_ipv4, result.domain_name
+            )
+            .as_bytes()
+            .into(),
+        )?;
+
+        // Store the VM IPv4 in DNS as well so `set-ipv4` is automatic
+        if let Err(e) = self.dns_store.set_ipv4(hostname, result.vm_ipv4) {
+            tracing::warn!(%e, "failed to record VM IPv4 in DNS (non-fatal)");
+        }
+
+        // Activate: copy closure + switch-to-configuration
+        let (exit_code, output_chunks) = self
+            .backend
+            .activate(hostname, system_path, result.vm_ipv4)
+            .await?;
+
+        // Send collected output to the SSH channel
+        for chunk in &output_chunks {
+            session.data(channel, chunk.clone().into())?;
+        }
+
+        session.exit_status_request(channel, exit_code)?;
         session.close(channel)?;
         Ok(())
     }

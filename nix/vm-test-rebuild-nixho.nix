@@ -103,20 +103,22 @@ in
       server.succeed("test -e ${systemPath}")
       print("store path verified on server")
 
-      # --- Test 2: activation command returns Hello nixho ---
+      # --- Test 2: activation command triggers backend (which will error without libvirtd) ---
+      # Without libvirtd on this server, the backend provisioning will fail.
+      # The handler should return a clean error message via SSH.
       result = client.succeed(
         "ssh -p ${toString sshPort} -o StrictHostKeyChecking=no "
-        f"root@{addr} '${systemPath}/bin/switch-to-configuration switch'"
+        f"root@{addr} '${systemPath}/bin/switch-to-configuration switch' 2>&1 || true"
       ).strip()
-      assert "Hello nixho" in result, f"Expected Hello nixho, got: {result}"
+      assert "nixho:" in result, f"Expected nixho output, got: {result}"
       print(f"Activation returned: {result}")
 
-      # --- Test 3: systemd-run wrapped activation also returns Hello nixho ---
+      # --- Test 3: systemd-run wrapped activation also triggers backend ---
       result_sdr = client.succeed(
         "ssh -p ${toString sshPort} -o StrictHostKeyChecking=no "
-        f"root@{addr} 'systemd-run --pipe --quiet ${systemPath}/bin/switch-to-configuration test'"
+        f"root@{addr} 'systemd-run --pipe --quiet ${systemPath}/bin/switch-to-configuration test' 2>&1 || true"
       ).strip()
-      assert "Hello nixho" in result_sdr, f"Expected Hello nixho from systemd-run, got: {result_sdr}"
+      assert "nixho:" in result_sdr, f"Expected nixho output from systemd-run, got: {result_sdr}"
 
       # --- Test 4: nix-env --set with profile namespacing ---
       client.succeed(
