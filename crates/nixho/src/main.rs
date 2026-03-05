@@ -23,6 +23,7 @@ ENVIRONMENT VARIABLES:
   NIXHO_BASE_IMAGE    Path to base NixOS qcow2 image [default: /var/lib/nixho/base.qcow2]
   NIXHO_VM_MEMORY_KIB VM memory in KiB [default: 1048576]
   NIXHO_VM_VCPUS      VM vCPU count [default: 1]
+  NIXHO_UPLINK_IFACE  Network interface for proxy NDP [default: eth1]
   NIXHO_IPV4_NAME     Name to assign IPv4 to (required for set-ipv4)
   NIXHO_IPV4_ADDR     IPv4 address to assign (required for set-ipv4)"
 )]
@@ -54,6 +55,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 state_dir: config.backend.state_dir,
                 memory_kib: config.backend.memory_kib,
                 vcpus: config.backend.vcpus,
+                uplink_interface: config.backend.uplink_interface,
             };
             let backend_store = nixho_backend::store::BackendStore::new(db.clone())?;
             let backend = std::sync::Arc::new(nixho_backend::libvirt::LibvirtBackend::new(

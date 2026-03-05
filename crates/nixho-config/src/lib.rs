@@ -33,6 +33,7 @@ pub const NIXHO_LIBVIRT_URI: &str = "NIXHO_LIBVIRT_URI";
 pub const NIXHO_BASE_IMAGE: &str = "NIXHO_BASE_IMAGE";
 pub const NIXHO_VM_MEMORY_KIB: &str = "NIXHO_VM_MEMORY_KIB";
 pub const NIXHO_VM_VCPUS: &str = "NIXHO_VM_VCPUS";
+pub const NIXHO_UPLINK_IFACE: &str = "NIXHO_UPLINK_IFACE";
 
 // --- IPv6 prefix with CIDR length ---
 
@@ -108,6 +109,7 @@ pub struct BackendConfig {
     pub state_dir: std::path::PathBuf,
     pub memory_kib: u64,
     pub vcpus: u32,
+    pub uplink_interface: String,
 }
 
 // --- Top-level commands ---
@@ -204,6 +206,7 @@ impl Config {
                     var: NIXHO_VM_VCPUS,
                     reason: format!("{e}"),
                 })?;
+        let uplink_interface = env_or(NIXHO_UPLINK_IFACE, "eth1");
 
         let backend = BackendConfig {
             libvirt_uri,
@@ -211,6 +214,7 @@ impl Config {
             state_dir,
             memory_kib: vm_memory_kib,
             vcpus: vm_vcpus,
+            uplink_interface,
         };
 
         let command = match command_str.as_str() {

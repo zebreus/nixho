@@ -3,9 +3,11 @@
   lib,
   pkgs,
   ...
-}: let
+}:
+let
   cfg = config.services.nixho;
-in {
+in
+{
   options.services.nixho = {
     enable = lib.mkEnableOption "nixho DNS and SSH service";
 
@@ -73,6 +75,12 @@ in {
       default = 1;
       description = "Number of vCPUs for each provisioned VM.";
     };
+
+    uplinkInterface = lib.mkOption {
+      type = lib.types.str;
+      default = "eth1";
+      description = "Network interface for proxy NDP (external-facing uplink). Inner VMs are made reachable to external hosts via proxy NDP entries on this interface.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -95,9 +103,9 @@ in {
 
     systemd.services.nixho = {
       description = "nixho DNS and SSH server";
-      wantedBy = ["multi-user.target"];
-      after = ["network.target"] ++ lib.optionals (cfg.baseImage != null) ["libvirtd.service"];
-      requires = lib.optionals (cfg.baseImage != null) ["libvirtd.service"];
+      wantedBy = [ "multi-user.target" ];
+      after = [ "network.target" ] ++ lib.optionals (cfg.baseImage != null) [ "libvirtd.service" ];
+      requires = lib.optionals (cfg.baseImage != null) [ "libvirtd.service" ];
 
       # Ensure the libvirt default NAT network is running and has IPv6 enabled
       preStart = lib.mkIf (cfg.baseImage != null) ''
@@ -122,11 +130,23 @@ in {
         NIXHO_LIBVIRT_URI = cfg.libvirtUri;
         NIXHO_VM_MEMORY_KIB = toString cfg.vmMemoryKiB;
         NIXHO_VM_VCPUS = toString cfg.vmVcpus;
-      } // lib.optionalAttrs (cfg.baseImage != null) {
+        NIXHO_UPLINK_IFACE = cfg.uplinkInterface;
+      }
+      // lib.optionalAttrs (cfg.baseImage != null) {
         NIXHO_BASE_IMAGE = "${toString cfg.baseImage}/nixos.qcow2";
       };
 
-      path = lib.optionals (cfg.baseImage != null) [pkgs.qemu pkgs.libvirt pkgs.cdrkit pkgs.openssh pkgs.nix pkgs.iproute2 pkgs.procps pkgs.iptables pkgs.sshpass];
+      path = lib.optionals (cfg.baseImage != null) [
+        pkgs.qemu
+        pkgs.libvirt
+        pkgs.cdrkit
+        pkgs.openssh
+        pkgs.nix
+        pkgs.iproute2
+        pkgs.procps
+        pkgs.iptables
+        pkgs.sshpass
+      ];
 
       serviceConfig = {
         ExecStart = "${pkgs.nixho}/bin/nixho";
@@ -136,11 +156,15 @@ in {
     };
 
     networking.firewall = {
-      allowedUDPPorts = [cfg.dnsPort];
-      allowedTCPPorts = [cfg.dnsPort cfg.sshPort];
-    } // lib.optionalAttrs (cfg.baseImage != null) {
+      allowedUDPPorts = [ cfg.dnsPort ];
+      allowedTCPPorts = [
+        cfg.dnsPort
+        cfg.sshPort
+      ];
+    }
+    // lib.optionalAttrs (cfg.baseImage != null) {
       # Trust virbr0 so inner VMs can communicate freely (DHCP, SSH, etc.)
-      trustedInterfaces = ["virbr0"];
+      trustedInterfaces = [ "virbr0" ];
       # Allow forwarded IPv6 traffic between the uplink and virbr0.
       # Without this, the default NixOS firewall drops forwarded packets.
       extraCommands = ''

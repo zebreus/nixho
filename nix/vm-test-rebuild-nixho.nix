@@ -1,81 +1,93 @@
 {
   self,
   system,
-}: let
+}:
+let
   pkgs = import self.inputs.nixpkgs {
     inherit system;
-    overlays = [self.overlays.default];
+    overlays = [ self.overlays.default ];
   };
 
   sshPort = 2222;
   deployConfig = (import ./vm-test-deploy-config.nix) pkgs;
 in
-  pkgs.testers.nixosTest {
-    name = "nixho-rebuild";
-    globalTimeout = 120;
+pkgs.testers.nixosTest {
+  name = "nixho-rebuild";
+  globalTimeout = 120;
 
-    nodes.server = {
-      imports = [self.nixosModules.default];
+  nodes.server = {
+    imports = [ self.nixosModules.default ];
 
-      environment.systemPackages = [pkgs.sqlite];
+    environment.systemPackages = [ pkgs.sqlite ];
 
-      services.nixho = {
-        enable = true;
-        ipv6Prefix = "fd00:1::/64";
-        dnsPort = 53;
-        sshPort = sshPort;
-      };
-
-      networking.interfaces.eth1.ipv6.addresses = [
-        {
-          address = "fd00::1";
-          prefixLength = 64;
-        }
-      ];
-
-      networking.localCommands = ''
-        ip -6 route replace local fd00:1::/64 dev lo
-      '';
-
-      # The nixho SSH handler spawns nix-store --serve, so nix must be available
-      nix.settings.experimental-features = ["nix-command" "flakes"];
-
+    services.nixho = {
+      enable = true;
+      ipv6Prefix = "fd00:1::/64";
+      dnsPort = 53;
+      sshPort = sshPort;
     };
 
-    nodes.client = {
-      environment.systemPackages = [pkgs.openssh pkgs.dnsutils];
+    networking.interfaces.eth1.ipv6.addresses = [
+      {
+        address = "fd00::1";
+        prefixLength = 64;
+      }
+    ];
 
-      # Make the deploy closure available in the client VM's Nix store
-      system.extraDependencies = [deployConfig.config.system.build.toplevel];
+    networking.localCommands = ''
+      ip -6 route replace local fd00:1::/64 dev lo
+    '';
 
-      networking.interfaces.eth1.ipv6.addresses = [
-        {
-          address = "fd00::2";
-          prefixLength = 64;
-        }
+    # The nixho SSH handler spawns nix-store --serve, so nix must be available
+    nix.settings.experimental-features = [
+      "nix-command"
+      "flakes"
+    ];
+
+  };
+
+  nodes.client = {
+    environment.systemPackages = [
+      pkgs.openssh
+      pkgs.dnsutils
+    ];
+
+    # Make the deploy closure available in the client VM's Nix store
+    system.extraDependencies = [ deployConfig.config.system.build.toplevel ];
+
+    networking.interfaces.eth1.ipv6.addresses = [
+      {
+        address = "fd00::2";
+        prefixLength = 64;
+      }
+    ];
+
+    networking.interfaces.eth1.ipv6.routes = [
+      {
+        address = "fd00:1::";
+        prefixLength = 64;
+        via = "fd00::1";
+      }
+    ];
+
+    nix.settings = {
+      experimental-features = [
+        "nix-command"
+        "flakes"
       ];
-
-      networking.interfaces.eth1.ipv6.routes = [
-        {
-          address = "fd00:1::";
-          prefixLength = 64;
-          via = "fd00::1";
-        }
-      ];
-
-      nix.settings = {
-        experimental-features = ["nix-command" "flakes"];
-      };
-
-      programs.ssh.extraConfig = ''
-        StrictHostKeyChecking no
-        UserKnownHostsFile /dev/null
-      '';
     };
 
-    testScript = let
+    programs.ssh.extraConfig = ''
+      StrictHostKeyChecking no
+      UserKnownHostsFile /dev/null
+    '';
+  };
+
+  testScript =
+    let
       systemPath = deployConfig.config.system.build.toplevel;
-    in ''
+    in
+    ''
       start_all()
 
       server.wait_for_unit("nixho.service")
@@ -137,4 +149,4 @@ in
       assert "${systemPath}" in deployment_out, f"Deployment should record system_path, got: {deployment_out}"
       print("deployment recorded in DB")
     '';
-  }
+}

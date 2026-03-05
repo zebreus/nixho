@@ -10,8 +10,6 @@ use crate::{ActivationStream, Backend, ProvisionResult};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LibvirtError {
-    #[error("libvirt error: {0}")]
-    Virt(#[from] virt::error::Error),
     #[error("store error: {0}")]
     Store(#[from] crate::store::BackendStoreError),
     #[error("io error: {0}")]
@@ -39,6 +37,8 @@ pub struct LibvirtConfig {
     pub memory_kib: u64,
     /// vCPU count per VM (default: 1).
     pub vcpus: u32,
+    /// Network interface for proxy NDP (external-facing uplink).
+    pub uplink_interface: String,
 }
 
 impl Default for LibvirtConfig {
@@ -49,6 +49,7 @@ impl Default for LibvirtConfig {
             state_dir: PathBuf::from("/var/lib/nixho/vms"),
             memory_kib: 1_048_576,
             vcpus: 1,
+            uplink_interface: "eth1".to_string(),
         }
     }
 }
@@ -382,10 +383,17 @@ echo "nixho-ipv6: assigned $IPV6_ADDR to $IFACE, gw $IPV6_GW"
 
         // 3. Add proxy NDP entry for the base address on the uplink interface
         //    so that external hosts can reach the inner VM via NDP.
-        //    We use eth1 as the external-facing interface (matching the NixOS test
-        //    and typical module setup). Non-fatal if it fails.
+        //    The interface is configurable via NIXHO_UPLINK_IFACE (default: eth1).
         let status = Command::new("ip")
-            .args(["-6", "neigh", "add", "proxy", &addr_str, "dev", "eth1"])
+            .args([
+                "-6",
+                "neigh",
+                "add",
+                "proxy",
+                &addr_str,
+                "dev",
+                &self.config.uplink_interface,
+            ])
             .status()
             .await?;
 
@@ -876,9 +884,8 @@ impl LibvirtBackend {
         let ip_str = vm_ipv4.to_string();
         let key_path = self.ensure_ssh_key().await?;
         let key_str = key_path.to_str().unwrap_or("").to_string();
-        let ssh_opts = format!(
-            "-i {key_str} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null"
-        );
+        let ssh_opts =
+            format!("-i {key_str} -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null");
         let hostname = hostname.to_string();
         let system_path = system_path.to_string();
 
@@ -895,15 +902,27 @@ impl LibvirtBackend {
 
         let handle = tokio::spawn(async move {
             // Step 1: Copy the closure to the inner VM via `nix copy`.
-            send!(tx, format!("nixho: copying closure to {hostname} ({ip_str})...\n"));
+            send!(
+                tx,
+                format!("nixho: copying closure to {hostname} ({ip_str})...\n")
+            );
 
             let mut nix_copy = Command::new("nix")
-                .args(["copy", "--to", &format!("ssh://root@{ip_str}"), &system_path])
+                .args([
+                    "copy",
+                    "--to",
+                    &format!("ssh://root@{ip_str}"),
+                    &system_path,
+                ])
                 .env("NIX_SSHOPTS", &ssh_opts)
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .map_err(|e| crate::BackendError::other(std::io::Error::other(format!("nix copy spawn failed: {e}"))))?;
+                .map_err(|e| {
+                    crate::BackendError::other(std::io::Error::other(format!(
+                        "nix copy spawn failed: {e}"
+                    )))
+                })?;
 
             // Stream stderr of nix copy (progress output goes there).
             if let Some(mut stderr) = nix_copy.stderr.take() {
@@ -921,24 +940,34 @@ impl LibvirtBackend {
                 });
             }
 
-            let nix_copy_status = nix_copy
-                .wait()
-                .await
-                .map_err(|e| crate::BackendError::other(std::io::Error::other(format!("nix copy wait failed: {e}"))))?;
+            let nix_copy_status = nix_copy.wait().await.map_err(|e| {
+                crate::BackendError::other(std::io::Error::other(format!(
+                    "nix copy wait failed: {e}"
+                )))
+            })?;
 
             if !nix_copy_status.success() {
-                send!(tx, format!("nixho: nix copy failed with status {nix_copy_status}\n"));
+                send!(
+                    tx,
+                    format!("nixho: nix copy failed with status {nix_copy_status}\n")
+                );
                 return Ok::<u32, crate::BackendError>(nix_copy_status.code().unwrap_or(1) as u32);
             }
 
-            send!(tx, format!("nixho: activating {system_path} on {hostname}...\n"));
+            send!(
+                tx,
+                format!("nixho: activating {system_path} on {hostname}...\n")
+            );
 
             // Step 2: Set the system profile on the inner VM.
             let profile_status = Command::new("ssh")
                 .args([
-                    "-i", &key_str,
-                    "-o", "StrictHostKeyChecking=no",
-                    "-o", "UserKnownHostsFile=/dev/null",
+                    "-i",
+                    &key_str,
+                    "-o",
+                    "StrictHostKeyChecking=no",
+                    "-o",
+                    "UserKnownHostsFile=/dev/null",
                     &format!("root@{ip_str}"),
                     &format!("nix-env -p /nix/var/nix/profiles/system --set {system_path}"),
                 ])
@@ -946,26 +975,40 @@ impl LibvirtBackend {
                 .stderr(Stdio::null())
                 .status()
                 .await
-                .map_err(|e| crate::BackendError::other(std::io::Error::other(format!("ssh profile set failed: {e}"))))?;
+                .map_err(|e| {
+                    crate::BackendError::other(std::io::Error::other(format!(
+                        "ssh profile set failed: {e}"
+                    )))
+                })?;
 
             if !profile_status.success() {
-                send!(tx, format!("nixho: profile set failed with status {profile_status}\n"));
+                send!(
+                    tx,
+                    format!("nixho: profile set failed with status {profile_status}\n")
+                );
             }
 
             // Step 3: Run switch-to-configuration on the inner VM, streaming
             // its stdout and stderr to the client in real time.
             let mut child = Command::new("ssh")
                 .args([
-                    "-i", &key_str,
-                    "-o", "StrictHostKeyChecking=no",
-                    "-o", "UserKnownHostsFile=/dev/null",
+                    "-i",
+                    &key_str,
+                    "-o",
+                    "StrictHostKeyChecking=no",
+                    "-o",
+                    "UserKnownHostsFile=/dev/null",
                     &format!("root@{ip_str}"),
                     &format!("{system_path}/bin/switch-to-configuration switch"),
                 ])
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
-                .map_err(|e| crate::BackendError::other(std::io::Error::other(format!("ssh switch-to-config spawn failed: {e}"))))?;
+                .map_err(|e| {
+                    crate::BackendError::other(std::io::Error::other(format!(
+                        "ssh switch-to-config spawn failed: {e}"
+                    )))
+                })?;
 
             // Stream stdout.
             if let Some(mut stdout) = child.stdout.take() {
@@ -999,10 +1042,11 @@ impl LibvirtBackend {
                 });
             }
 
-            let status = child
-                .wait()
-                .await
-                .map_err(|e| crate::BackendError::other(std::io::Error::other(format!("ssh switch-to-config wait failed: {e}"))))?;
+            let status = child.wait().await.map_err(|e| {
+                crate::BackendError::other(std::io::Error::other(format!(
+                    "ssh switch-to-config wait failed: {e}"
+                )))
+            })?;
             let code = status.code().unwrap_or(1) as u32;
 
             // Step 4: Re-apply the IPv6 address on the inner VM.
@@ -1019,9 +1063,12 @@ impl LibvirtBackend {
                 );
                 let reapply = Command::new("ssh")
                     .args([
-                        "-i", &key_str,
-                        "-o", "StrictHostKeyChecking=no",
-                        "-o", "UserKnownHostsFile=/dev/null",
+                        "-i",
+                        &key_str,
+                        "-o",
+                        "StrictHostKeyChecking=no",
+                        "-o",
+                        "UserKnownHostsFile=/dev/null",
                         &format!("root@{ip_str}"),
                         &ipv6_cmd,
                     ])
@@ -1033,12 +1080,17 @@ impl LibvirtBackend {
                     Ok(s) if s.success() => {
                         tracing::info!(%hostname, %ipv6_block, "re-applied IPv6 address after activation");
                     }
-                    Ok(s) => tracing::warn!(%hostname, status = %s, "failed to re-apply IPv6 address"),
+                    Ok(s) => {
+                        tracing::warn!(%hostname, status = %s, "failed to re-apply IPv6 address")
+                    }
                     Err(e) => tracing::warn!(%hostname, %e, "SSH to re-apply IPv6 address failed"),
                 }
             }
 
-            send!(tx, format!("nixho: activation completed with exit code {code}\n"));
+            send!(
+                tx,
+                format!("nixho: activation completed with exit code {code}\n")
+            );
             Ok(code)
         });
 

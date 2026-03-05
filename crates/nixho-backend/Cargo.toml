@@ -10,5 +10,3 @@ tokio = { workspace = true }
 tracing = { workspace = true }
 thiserror = { workspace = true }
 async-trait = { workspace = true }
-virt = "0.4"
-uuid = { version = "1", features = ["v4"] }

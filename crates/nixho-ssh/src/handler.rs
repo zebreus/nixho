@@ -309,10 +309,10 @@ impl NixhoSshHandler {
             .into(),
         )?;
 
-        // Store the VM IPv4 in DNS as well so `set-ipv4` is automatic
-        if let Err(e) = self.dns_store.set_ipv4(hostname, result.vm_ipv4) {
-            tracing::warn!(%e, "failed to record VM IPv4 in DNS (non-fatal)");
-        }
+        // NOTE: We do NOT publish the VM's NAT IPv4 (192.168.122.x) as a DNS
+        // A record — that address is only reachable from the nixho host itself.
+        // IPv4 A records should only be set via the explicit `set-ipv4` CLI command
+        // with the host's real public IPv4 address.
 
         // Activate: copy closure + switch-to-configuration, streaming output
         // back to the SSH client as it is produced by the inner VM.
@@ -328,10 +328,11 @@ impl NixhoSshHandler {
         }
 
         // Now that all output has been forwarded, collect the exit code.
-        let exit_code = activation
-            .exit_code
-            .await
-            .map_err(|e| HandlerError::Io(std::io::Error::other(format!("activation task panicked: {e}"))))??;
+        let exit_code = activation.exit_code.await.map_err(|e| {
+            HandlerError::Io(std::io::Error::other(format!(
+                "activation task panicked: {e}"
+            )))
+        })??;
 
         // After successful activation, enable IPv6 forwarding so all future
         // connections (including SSH) go directly to the inner VM.
