@@ -335,6 +335,7 @@
                   ipv4PrefixLen = 16;
                   ipv4PrefixCustomerLen = 28;
                   sshPort = 22;
+                  dnsPort = 53;
                   baseImage = self.packages.x86_64-linux.base-image;
                   vmMemoryKiB = 1048576;
                   vmVcpus = 2;
@@ -400,6 +401,7 @@
                 # Permit root login for easy testing
                 services.openssh.enable = true;
                 services.openssh.settings.PermitRootLogin = "yes";
+                services.openssh.ports = [ 2222 ];
                 users.users.root.initialPassword = "root";
 
                 # These are required for the top-level NixOS evaluation to pass
