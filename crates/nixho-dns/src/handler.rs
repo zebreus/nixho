@@ -301,7 +301,7 @@ fn extract_hostname(query_name: &LowerName, zone: &LowerName) -> String {
 fn ipv6_reverse_zone(prefix: &Ipv6Prefix) -> Name {
     let octets = prefix.addr.octets();
     // Total nibbles covering the prefix (one nibble = 4 bits)
-    let nibble_count = (prefix.len as usize).div_ceil(4);
+    let nibble_count = (prefix.prefix_len as usize).div_ceil(4);
     let mut nibbles = Vec::with_capacity(nibble_count);
     for &byte in &octets[..nibble_count.div_ceil(2).min(16)] {
         nibbles.push((byte >> 4) & 0xf);
@@ -355,7 +355,7 @@ mod tests {
 
     #[test]
     fn reverse_zone_64() {
-        let prefix = Ipv6Prefix::parse("fd00:1::/64").unwrap();
+        let prefix = Ipv6Prefix::new("fd00:1::".parse().unwrap(), 64, 96).unwrap();
         let zone = ipv6_reverse_zone(&prefix);
         assert_eq!(
             zone.to_string(),
@@ -365,7 +365,7 @@ mod tests {
 
     #[test]
     fn reverse_zone_48() {
-        let prefix = Ipv6Prefix::parse("2001:db8:abcd::/48").unwrap();
+        let prefix = Ipv6Prefix::new("2001:db8:abcd::".parse().unwrap(), 48, 96).unwrap();
         let zone = ipv6_reverse_zone(&prefix);
         assert_eq!(zone.to_string(), "d.c.b.a.8.b.d.0.1.0.0.2.ip6.arpa.");
     }

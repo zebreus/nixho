@@ -1,92 +1,109 @@
 {
   self,
   system,
-}: let
+}:
+let
   pkgs = import self.inputs.nixpkgs {
     inherit system;
-    overlays = [self.overlays.default];
+    overlays = [ self.overlays.default ];
   };
 
   sshPort = 2222;
   deployConfig = (import ./vm-test-deploy-config.nix) pkgs;
 in
-  pkgs.testers.nixosTest {
-    name = "nixho-rebuild-substituter";
-    globalTimeout = 120;
+pkgs.testers.nixosTest {
+  name = "nixho-rebuild-substituter";
+  globalTimeout = 120;
 
-    nodes.server = {
-      imports = [self.nixosModules.default];
+  nodes.server = {
+    imports = [ self.nixosModules.default ];
 
-      services.nixho = {
-        enable = true;
-        ipv6Prefix = "fd00:1::/64";
-        dnsPort = 53;
-        sshPort = sshPort;
-      };
-
-      networking.interfaces.eth1.ipv6.addresses = [
-        {
-          address = "fd00::1";
-          prefixLength = 64;
-        }
-      ];
-
-      networking.localCommands = ''
-        ip -6 route replace local fd00:1::/64 dev lo
-      '';
-
-      nix.settings = {
-        experimental-features = ["nix-command" "flakes"];
-      };
+    services.nixho = {
+      enable = true;
+      ipv6Prefix = "fd00:1::";
+      ipv6PrefixLen = 64;
+      ipv6PrefixCustomerLen = 96;
+      dnsPort = 53;
+      sshPort = sshPort;
     };
 
-    nodes.reference = {
-      networking.interfaces.eth1.ipv6.addresses = [
-        {
-          address = "fd00::20";
-          prefixLength = 64;
-        }
+    networking.interfaces.eth1.ipv6.addresses = [
+      {
+        address = "fd00::1";
+        prefixLength = 64;
+      }
+    ];
+
+    networking.localCommands = ''
+      ip -6 route replace local fd00:1::/64 dev lo
+    '';
+
+    nix.settings = {
+      experimental-features = [
+        "nix-command"
+        "flakes"
       ];
-
-      nix.settings.experimental-features = ["nix-command" "flakes"];
-
-      services.openssh = {
-        enable = true;
-        settings.PermitRootLogin = "yes";
-      };
     };
+  };
 
-    nodes.client = {
-      environment.systemPackages = [pkgs.openssh pkgs.dnsutils];
+  nodes.reference = {
+    networking.interfaces.eth1.ipv6.addresses = [
+      {
+        address = "fd00::20";
+        prefixLength = 64;
+      }
+    ];
 
-      system.extraDependencies = [deployConfig.config.system.build.toplevel];
+    nix.settings.experimental-features = [
+      "nix-command"
+      "flakes"
+    ];
 
-      networking.interfaces.eth1.ipv6.addresses = [
-        {
-          address = "fd00::2";
-          prefixLength = 64;
-        }
-      ];
-
-      networking.interfaces.eth1.ipv6.routes = [
-        {
-          address = "fd00:1::";
-          prefixLength = 64;
-          via = "fd00::1";
-        }
-      ];
-
-      nix.settings.experimental-features = ["nix-command" "flakes"];
-
-      programs.ssh.extraConfig = ''
-        StrictHostKeyChecking no
-        UserKnownHostsFile /dev/null
-      '';
+    services.openssh = {
+      enable = true;
+      settings.PermitRootLogin = "yes";
     };
+  };
 
-    testScript = let
+  nodes.client = {
+    environment.systemPackages = [
+      pkgs.openssh
+      pkgs.dnsutils
+    ];
+
+    system.extraDependencies = [ deployConfig.config.system.build.toplevel ];
+
+    networking.interfaces.eth1.ipv6.addresses = [
+      {
+        address = "fd00::2";
+        prefixLength = 64;
+      }
+    ];
+
+    networking.interfaces.eth1.ipv6.routes = [
+      {
+        address = "fd00:1::";
+        prefixLength = 64;
+        via = "fd00::1";
+      }
+    ];
+
+    nix.settings.experimental-features = [
+      "nix-command"
+      "flakes"
+    ];
+
+    programs.ssh.extraConfig = ''
+      StrictHostKeyChecking no
+      UserKnownHostsFile /dev/null
+    '';
+  };
+
+  testScript =
+    let
       systemPath = deployConfig.config.system.build.toplevel;
-    in ''
+    in
+    ''
       start_all()
 
       server.wait_for_unit("nixho.service")
@@ -122,4 +139,4 @@ in
       reference.succeed("test -e ${systemPath}")
       print("nix copy with --substitute-on-destination to reference target succeeded")
     '';
-  }
+}

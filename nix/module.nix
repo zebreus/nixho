@@ -17,15 +17,62 @@ in
       description = "DNS zone name served by nixho.";
     };
 
-    ipv6Prefix = lib.mkOption {
-      type = lib.types.str;
-      description = "IPv6 prefix in CIDR notation for automatic /96 address allocation (e.g. fd00:1::/64 or 2001:db8:abcd::/48).";
+    ipv4HostAddress = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "The host's own public IPv4 address (used for DNS zone apex A record).";
     };
 
-    listenAddress = lib.mkOption {
+    ipv6HostAddress = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "The host's own public IPv6 address (used for DNS zone apex AAAA record).";
+    };
+
+    ipv6Prefix = lib.mkOption {
       type = lib.types.str;
-      default = "::";
-      description = "Address the DNS server listens on.";
+      description = "IPv6 prefix address for automatic customer address allocation (e.g. 'fd00:1::' or '2001:db8:abcd::').";
+    };
+
+    ipv6PrefixLen = lib.mkOption {
+      type = lib.types.int;
+      description = "IPv6 prefix length (1–127). Defines the overall address pool.";
+    };
+
+    ipv6PrefixCustomerLen = lib.mkOption {
+      type = lib.types.int;
+      default = 96;
+      description = "Per-customer IPv6 block length (e.g. 96 for /96 subnets). Must be greater than ipv6PrefixLen.";
+    };
+
+    ipv4Prefix = lib.mkOption {
+      type = lib.types.nullOr lib.types.str;
+      default = null;
+      description = "IPv4 prefix address for customer VM subnets (DNAT/SNAT), e.g. '10.87.0.0'.";
+    };
+
+    ipv4PrefixLen = lib.mkOption {
+      type = lib.types.int;
+      default = 16;
+      description = "IPv4 prefix length (e.g. 16 for 10.87.0.0/16). Defines the overall address pool.";
+    };
+
+    ipv4PrefixCustomerLen = lib.mkOption {
+      type = lib.types.int;
+      default = 28;
+      description = "IPv4 per-customer prefix length (e.g. 28 for /28 subnets). Each customer VM gets a subnet of this size.";
+    };
+
+    ipv4InternalPrefix = lib.mkOption {
+      type = lib.types.str;
+      default = "192.168.2.0";
+      description = "Internal IPv4 prefix for host↔VM tap links. .1 = gateway (host), .2 = VM. Shared per-tap, isolated by point-to-point link.";
+    };
+
+    ipv4InternalPrefixLen = lib.mkOption {
+      type = lib.types.int;
+      default = 24;
+      description = "Internal IPv4 prefix length (e.g. 24 for /24).";
     };
 
     dnsPort = lib.mkOption {
@@ -38,12 +85,6 @@ in
       type = lib.types.port;
       default = 22;
       description = "Port the SSH server listens on.";
-    };
-
-    sshListenAddress = lib.mkOption {
-      type = lib.types.str;
-      default = "::";
-      description = "Address the SSH server listens on.";
     };
 
     dataDir = lib.mkOption {
@@ -79,11 +120,14 @@ in
     uplinkInterface = lib.mkOption {
       type = lib.types.str;
       default = "eth1";
-      description = "Network interface for proxy NDP (external-facing uplink). Inner VMs are made reachable to external hosts via proxy NDP entries on this interface.";
+      description = "Network interface for proxy NDP (external-facing uplink). Customer VMs are made reachable to external hosts via proxy NDP entries on this interface.";
     };
   };
 
   config = lib.mkIf cfg.enable {
+    # libvirtd is still needed for QEMU domain management (virsh define/start/etc.)
+    # but we do NOT use the libvirt default network — each customer VM gets its
+    # own tap device (nxh<index>) managed by nixho directly.
     virtualisation.libvirtd = lib.mkIf (cfg.baseImage != null) {
       enable = true;
       onShutdown = "shutdown";
@@ -91,14 +135,12 @@ in
     };
 
     # Enable IPv6 forwarding and proxy NDP when VM provisioning is active.
-    # This allows the outer host to forward traffic for allocated /96 blocks
-    # to inner VMs on virbr0.
-    # Also ensure IPv6 is not disabled by default on new interfaces (like virbr0),
-    # which the kernel might create with IPv6 disabled.
+    # Enable IPv4 forwarding for NATted customer VM traffic.
     boot.kernel.sysctl = lib.mkIf (cfg.baseImage != null) {
       "net.ipv6.conf.all.forwarding" = 1;
       "net.ipv6.conf.all.proxy_ndp" = 1;
       "net.ipv6.conf.default.disable_ipv6" = 0;
+      "net.ipv4.ip_forward" = 1;
     };
 
     systemd.services.nixho = {
@@ -107,55 +149,34 @@ in
       after = [ "network.target" ] ++ lib.optionals (cfg.baseImage != null) [ "libvirtd.service" ];
       requires = lib.optionals (cfg.baseImage != null) [ "libvirtd.service" ];
 
-      # Ensure the libvirt default NAT network is running with DHCP but
-      # without dnsmasq DNS (which would conflict with nixho on port 53).
-      # We (re)define the default network from a custom XML that sets
-      # dns enable='no', keeping only the DHCP server on virbr0.
-      preStart = lib.mkIf (cfg.baseImage != null) ''
-        NETXML=$(mktemp)
-        cat > "$NETXML" <<'EOF'
-        <network>
-          <name>default</name>
-          <forward mode='nat'/>
-          <bridge name='virbr0' stp='on' delay='0'/>
-          <dns enable='no'/>
-          <ip address='192.168.122.1' netmask='255.255.255.0'>
-            <dhcp>
-              <range start='192.168.122.2' end='192.168.122.254'/>
-            </dhcp>
-          </ip>
-        </network>
-        EOF
-        # Tear down the existing default network (if any) and redefine it
-        ${pkgs.libvirt}/bin/virsh net-destroy default 2>/dev/null || true
-        ${pkgs.libvirt}/bin/virsh net-undefine default 2>/dev/null || true
-        ${pkgs.libvirt}/bin/virsh net-define "$NETXML"
-        ${pkgs.libvirt}/bin/virsh net-start default 2>/dev/null || true
-        ${pkgs.libvirt}/bin/virsh net-autostart default 2>/dev/null || true
-        rm -f "$NETXML"
-        # Ensure IPv6 is enabled on virbr0 (libvirt may create it with IPv6 disabled).
-        # Toggle disable_ipv6 to force the kernel to re-initialise the IPv6 stack
-        # on the interface (a single 0-write may not suffice if IPv6 was never active).
-        ${pkgs.procps}/bin/sysctl -w net.ipv6.conf.virbr0.disable_ipv6=1 2>/dev/null || true
-        ${pkgs.procps}/bin/sysctl -w net.ipv6.conf.virbr0.disable_ipv6=0 2>/dev/null || true
-        sleep 1
-      '';
-
       environment = {
         NIXHO_DB = "${cfg.dataDir}/nixho.db";
-        NIXHO_DNS_ZONE = cfg.zone;
-        NIXHO_DNS_PREFIX = cfg.ipv6Prefix;
-        NIXHO_DNS_LISTEN = cfg.listenAddress;
+        NIXHO_ZONE = cfg.zone;
+        NIXHO_IPV6_PREFIX = cfg.ipv6Prefix;
+        NIXHO_IPV6_PREFIX_LEN = toString cfg.ipv6PrefixLen;
+        NIXHO_IPV6_PREFIX_CUSTOMER_LEN = toString cfg.ipv6PrefixCustomerLen;
         NIXHO_DNS_PORT = toString cfg.dnsPort;
-        NIXHO_SSH_LISTEN = cfg.sshListenAddress;
         NIXHO_SSH_PORT = toString cfg.sshPort;
         NIXHO_LIBVIRT_URI = cfg.libvirtUri;
         NIXHO_VM_MEMORY_KIB = toString cfg.vmMemoryKiB;
         NIXHO_VM_VCPUS = toString cfg.vmVcpus;
         NIXHO_UPLINK_IFACE = cfg.uplinkInterface;
+        NIXHO_IPV4_INTERNAL_PREFIX = cfg.ipv4InternalPrefix;
+        NIXHO_IPV4_INTERNAL_PREFIX_LEN = toString cfg.ipv4InternalPrefixLen;
       }
       // lib.optionalAttrs (cfg.baseImage != null) {
         NIXHO_BASE_IMAGE = "${toString cfg.baseImage}/nixos.qcow2";
+      }
+      // lib.optionalAttrs (cfg.ipv4HostAddress != null) {
+        NIXHO_IPV4_HOST_ADDRESS = cfg.ipv4HostAddress;
+      }
+      // lib.optionalAttrs (cfg.ipv6HostAddress != null) {
+        NIXHO_IPV6_HOST_ADDRESS = cfg.ipv6HostAddress;
+      }
+      // lib.optionalAttrs (cfg.ipv4Prefix != null) {
+        NIXHO_IPV4_PREFIX = cfg.ipv4Prefix;
+        NIXHO_IPV4_PREFIX_LEN = toString cfg.ipv4PrefixLen;
+        NIXHO_IPV4_PREFIX_CUSTOMER_LEN = toString cfg.ipv4PrefixCustomerLen;
       };
 
       path = lib.optionals (cfg.baseImage != null) [
@@ -174,6 +195,8 @@ in
         ExecStart = "${pkgs.nixho}/bin/nixho";
         StateDirectory = "nixho";
         Restart = "on-failure";
+        # CAP_NET_ADMIN is needed for creating tap devices, adding routes, etc.
+        AmbientCapabilities = lib.mkIf (cfg.baseImage != null) [ "CAP_NET_ADMIN" ];
       };
     };
 
@@ -185,17 +208,19 @@ in
       ];
     }
     // lib.optionalAttrs (cfg.baseImage != null) {
-      # Trust virbr0 so inner VMs can communicate freely (DHCP, SSH, etc.)
-      trustedInterfaces = [ "virbr0" ];
-      # Allow forwarded IPv6 traffic between the uplink and virbr0.
-      # Without this, the default NixOS firewall drops forwarded packets.
+      # Allow forwarded traffic for customer VM tap devices (nxh*).
+      # IPv6 is routed directly; IPv4 uses DNAT/SNAT.
       extraCommands = ''
-        ip6tables -I FORWARD -o virbr0 -j ACCEPT 2>/dev/null || true
-        ip6tables -I FORWARD -i virbr0 -j ACCEPT 2>/dev/null || true
+        ip6tables -I FORWARD -i nxh+ -j ACCEPT 2>/dev/null || true
+        ip6tables -I FORWARD -o nxh+ -j ACCEPT 2>/dev/null || true
+        iptables -I FORWARD -i nxh+ -j ACCEPT 2>/dev/null || true
+        iptables -I FORWARD -o nxh+ -j ACCEPT 2>/dev/null || true
       '';
       extraStopCommands = ''
-        ip6tables -D FORWARD -o virbr0 -j ACCEPT 2>/dev/null || true
-        ip6tables -D FORWARD -i virbr0 -j ACCEPT 2>/dev/null || true
+        ip6tables -D FORWARD -i nxh+ -j ACCEPT 2>/dev/null || true
+        ip6tables -D FORWARD -o nxh+ -j ACCEPT 2>/dev/null || true
+        iptables -D FORWARD -i nxh+ -j ACCEPT 2>/dev/null || true
+        iptables -D FORWARD -o nxh+ -j ACCEPT 2>/dev/null || true
       '';
     };
   };

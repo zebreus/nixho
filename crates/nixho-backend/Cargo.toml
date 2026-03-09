@@ -4,6 +4,7 @@ version.workspace = true
 edition.workspace = true
 
 [dependencies]
+nixho-config = { path = "../nixho-config" }
 nixho-store = { path = "../nixho-store" }
 rusqlite = { workspace = true }
 tokio = { workspace = true }

@@ -287,7 +287,7 @@ impl NixhoSshHandler {
             .map_err(|e| HandlerError::Io(std::io::Error::other(format!("key encode: {e}"))))?
             .to_string();
 
-        // Provision (or reuse) the VM
+        // Provision (or reuse) the customer VM
         session.data(
             channel,
             format!("nixho: provisioning VM for {hostname}...\n")
@@ -302,23 +302,18 @@ impl NixhoSshHandler {
         session.data(
             channel,
             format!(
-                "nixho: VM ready at {} (domain {})\n",
-                result.vm_ipv4, result.domain_name
+                "nixho: VM ready at {} / {} (domain {}, tap {})\n",
+                result.vm_ipv4, result.vm_ipv6, result.domain_name, result.tap_device
             )
             .as_bytes()
             .into(),
         )?;
 
-        // NOTE: We do NOT publish the VM's NAT IPv4 (192.168.122.x) as a DNS
-        // A record — that address is only reachable from the nixho host itself.
-        // IPv4 A records should only be set via the explicit `set-ipv4` CLI command
-        // with the host's real public IPv4 address.
-
         // Activate: copy closure + switch-to-configuration, streaming output
-        // back to the SSH client as it is produced by the inner VM.
+        // back to the SSH client as it is produced by the customer VM.
         let activation = self
             .backend
-            .activate(hostname, system_path, result.vm_ipv4, ipv6_block)
+            .activate(hostname, system_path, &result)
             .await?;
 
         // Forward output chunks to the SSH channel in real time.
@@ -334,25 +329,15 @@ impl NixhoSshHandler {
             )))
         })??;
 
-        // After successful activation, enable IPv6 forwarding so all future
-        // connections (including SSH) go directly to the inner VM.
+        // Routing and NAT are already configured during provision,
+        // so there is no separate enable_forwarding step.
         if exit_code == 0 {
-            if let Err(e) = self.backend.enable_forwarding(hostname, ipv6_block).await {
-                tracing::warn!(%e, %hostname, "failed to enable IPv6 forwarding (non-fatal)");
-                session.data(
-                    channel,
-                    format!("nixho: warning: IPv6 forwarding setup failed: {e}\n")
-                        .as_bytes()
-                        .into(),
-                )?;
-            } else {
-                session.data(
-                    channel,
-                    format!("nixho: IPv6 forwarding enabled for {hostname}\n")
-                        .as_bytes()
-                        .into(),
-                )?;
-            }
+            session.data(
+                channel,
+                format!("nixho: activation successful for {hostname}\n")
+                    .as_bytes()
+                    .into(),
+            )?;
         }
 
         session.exit_status_request(channel, exit_code)?;

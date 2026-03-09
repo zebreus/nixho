@@ -37,7 +37,7 @@ impl DnsService {
             listen = %self.config.listen,
             zone = %self.config.zone,
             prefix = %self.config.prefix.addr,
-            prefix_len = self.config.prefix.len,
+            prefix_len = self.config.prefix.prefix_len,
             "starting DNS server"
         );
 

@@ -2,15 +2,16 @@ use std::net::Ipv6Addr;
 
 use nixho_config::Ipv6Prefix;
 
-/// Compute the base address of the /96 block for a given allocation index.
+/// Compute the base address of the customer block for a given allocation index.
 ///
-/// Layout (P = prefix length):
+/// Layout (P = prefix length, C = customer length):
 ///   bits  0..(P-1):   fixed prefix
-///   bits  P..95:      allocation index  (96−P bits)
-///   bits  96..127:    host part (zero for the base address)
+///   bits  P..(C-1):   allocation index  (C−P bits)
+///   bits  C..127:     host part (zero for the base address)
 pub fn compute_address(prefix: &Ipv6Prefix, index: u64) -> Ipv6Addr {
-    let base = u128::from(prefix.addr) & prefix_mask(prefix.len);
-    let index_shifted = (index as u128) << 32;
+    let base = u128::from(prefix.addr) & prefix_mask(prefix.prefix_len);
+    let host_bits = 128 - prefix.customer_len as u32;
+    let index_shifted = (index as u128) << host_bits;
     Ipv6Addr::from(base | index_shifted)
 }
 
@@ -18,28 +19,35 @@ pub fn compute_address(prefix: &Ipv6Prefix, index: u64) -> Ipv6Addr {
 /// prefix. Returns `None` if the address is outside the prefix.
 pub fn extract_index(prefix: &Ipv6Prefix, addr: Ipv6Addr) -> Option<u64> {
     let addr_u128 = u128::from(addr);
-    let base_u128 = u128::from(prefix.addr) & prefix_mask(prefix.len);
-    if addr_u128 & prefix_mask(prefix.len) != base_u128 {
+    let base_u128 = u128::from(prefix.addr) & prefix_mask(prefix.prefix_len);
+    if addr_u128 & prefix_mask(prefix.prefix_len) != base_u128 {
         return None;
     }
-    let raw = (addr_u128 >> 32) as u64;
+    let host_bits = 128 - prefix.customer_len as u32;
+    let raw = (addr_u128 >> host_bits) as u64;
     let idx_bits = prefix.index_bits();
     let mask = index_mask(idx_bits);
     Some(raw & mask)
 }
 
-/// Check whether `addr` is the base address (bits 96-127 == 0) of a /96 block
-/// within the given prefix.
+/// Check whether `addr` is the base address (host bits == 0) of a customer
+/// block within the given prefix.
 pub fn is_base_of_block(prefix: &Ipv6Prefix, addr: Ipv6Addr) -> bool {
     let a = u128::from(addr);
-    extract_index(prefix, addr).is_some() && (a & 0xFFFF_FFFF) == 0
+    let host_bits = 128 - prefix.customer_len as u32;
+    let host_mask = if host_bits == 0 {
+        0u128
+    } else {
+        (1u128 << host_bits) - 1
+    };
+    extract_index(prefix, addr).is_some() && (a & host_mask) == 0
 }
 
 /// Check whether `addr` falls anywhere inside the given prefix.
 pub fn is_in_prefix(prefix: &Ipv6Prefix, addr: Ipv6Addr) -> bool {
     let a = u128::from(addr);
     let b = u128::from(prefix.addr);
-    let mask = prefix_mask(prefix.len);
+    let mask = prefix_mask(prefix.prefix_len);
     (a & mask) == (b & mask)
 }
 
@@ -68,11 +76,11 @@ mod tests {
     use super::*;
 
     fn prefix64() -> Ipv6Prefix {
-        Ipv6Prefix::parse("fd00:1::/64").unwrap()
+        Ipv6Prefix::new("fd00:1::".parse().unwrap(), 64, 96).unwrap()
     }
 
     fn prefix48() -> Ipv6Prefix {
-        Ipv6Prefix::parse("2001:db8:abcd::/48").unwrap()
+        Ipv6Prefix::new("2001:db8:abcd::".parse().unwrap(), 48, 96).unwrap()
     }
 
     // --- /64 prefix (32-bit index, same as before) ---
@@ -112,7 +120,7 @@ mod tests {
 
     #[test]
     fn p64_extract_wrong_prefix() {
-        let other = Ipv6Prefix::parse("fd00:2::/64").unwrap();
+        let other = Ipv6Prefix::new("fd00:2::".parse().unwrap(), 64, 96).unwrap();
         let addr = compute_address(&prefix64(), 1);
         assert_eq!(extract_index(&other, addr), None);
     }
@@ -179,7 +187,7 @@ mod tests {
 
     #[test]
     fn prefix_bits_preserved() {
-        let p = Ipv6Prefix::parse("2001:db8:abcd:ef01::/64").unwrap();
+        let p = Ipv6Prefix::new("2001:db8:abcd:ef01::".parse().unwrap(), 64, 96).unwrap();
         let addr = compute_address(&p, 7);
         assert_eq!(extract_index(&p, addr), Some(7));
         assert!(is_in_prefix(&p, addr));

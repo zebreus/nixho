@@ -70,12 +70,16 @@ pkgs.testers.nixosTest {
 
     services.nixho = {
       enable = true;
-      ipv6Prefix = "fd00:1::/64";
-      listenAddress = "fd00::1"; # Bind to specific address to avoid conflict with libvirtd dnsmasq
+      ipv6Prefix = "fd00:1::";
+      ipv6PrefixLen = 64;
+      ipv6PrefixCustomerLen = 96;
+      ipv4Prefix = "10.87.0.0";
+      ipv4PrefixLen = 16;
+      ipv4PrefixCustomerLen = 28;
       dnsPort = 53;
       sshPort = sshPort;
       baseImage = self.packages.${system}.base-image;
-      vmMemoryKiB = 524288; # 512 MiB for the inner VM
+      vmMemoryKiB = 524288; # 512 MiB
       vmVcpus = 1;
     };
 
@@ -94,9 +98,6 @@ pkgs.testers.nixosTest {
       "nix-command"
       "flakes"
     ];
-
-    # Allow all traffic on virbr0 (DHCP for inner VMs)
-    networking.firewall.trustedInterfaces = [ "virbr0" ];
   };
 
   nodes.client = {
@@ -146,9 +147,6 @@ pkgs.testers.nixosTest {
       server.wait_for_unit("nixho.service")
       server.wait_for_unit("libvirtd.service")
       server.wait_for_open_port(${toString sshPort})
-
-      # Verify libvirtd default network is running
-      server.wait_until_succeeds("virsh net-info default | grep -q 'Active.*yes'", timeout=30)
 
       # Check that /dev/kvm is available for nested virt
       server.succeed("test -c /dev/kvm")
@@ -206,19 +204,21 @@ pkgs.testers.nixosTest {
       console_log = server.succeed("cat /var/lib/nixho/nixho/vms/deploy1/console.log 2>&1 || true")
       print(f"Inner VM console log: {console_log}")
 
-      # Try to SSH into inner VM for diagnostics
+      # Try to SSH into customer VM for diagnostics
       inner_ip = server.succeed(
-        "virsh domifaddr nixho-deploy1 --source lease 2>/dev/null "
-        "| grep ipv4 | awk '{print $4}' | cut -d/ -f1 || true"
+        "sqlite3 /var/lib/nixho/nixho.db \"SELECT vm_ipv4 FROM vms WHERE hostname='deploy1'\" 2>/dev/null || true"
       ).strip()
       if inner_ip:
-          # Try key-based SSH first, then fall back to sshpass for diagnostics
           diag_cmd = (
-            "journalctl -u nixho-ipv6.service --no-pager 2>&1; "
+            "journalctl -u nixho-net.service --no-pager 2>&1; "
             "echo === IPv6 ADDRS ===; "
             "ip -6 addr show 2>&1 || true; "
             "echo === IPv6 ROUTES ===; "
             "ip -6 route show 2>&1 || true; "
+            "echo === IPv4 ADDRS ===; "
+            "ip -4 addr show 2>&1 || true; "
+            "echo === IPv4 ROUTES ===; "
+            "ip -4 route show 2>&1 || true; "
             "echo === LINK STATE ===; "
             "ip link show 2>&1 || true; "
             "echo === HOSTNAME ===; "
@@ -236,13 +236,11 @@ pkgs.testers.nixosTest {
             "-o ConnectTimeout=5 -o PreferredAuthentications=password "
             f"root@{inner_ip} '{diag_cmd}' 2>&1 || true"
           )
-          print(f"Inner VM diagnostics: {inner_diag}")
+          print(f"Customer VM diagnostics: {inner_diag}")
 
-      # Show dnsmasq leases and domifaddr for debugging
-      leases = server.succeed("cat /var/lib/libvirt/dnsmasq/default.leases 2>&1 || true")
-      print(f"DHCP leases: {leases}")
-      domifaddr = server.succeed("virsh domifaddr nixho-deploy1 --source lease 2>&1 || true")
-      print(f"domifaddr: {domifaddr}")
+      # Show tap devices for debugging
+      tap_devs = server.succeed("ip link show | grep nxh 2>&1 || true")
+      print(f"Tap devices: {tap_devs}")
 
       # Check IPv6 state on the outer host
       routes_v6 = server.succeed("ip -6 route show 2>&1 || true")
@@ -282,32 +280,32 @@ pkgs.testers.nixosTest {
       print(f"VM record in DB: {vm_out}")
 
       # --- Verify IPv6 forwarding was set up ---
-      # Check that the /96 route exists on virbr0
-      server.succeed(f"ip -6 route show {addr}/96 | grep -q virbr0")
-      print("IPv6 /96 route points to virbr0")
+      # Check that the /96 route exists on a tap device (nxh*)
+      server.succeed(f"ip -6 route show {addr}/96 | grep -q nxh")
+      print("IPv6 /96 route points to tap device")
 
       # Debug: show IPv6 state for diagnostics
       routes_v6 = server.succeed("ip -6 route show 2>&1 || true").strip()
       print(f"IPv6 routes: {routes_v6}")
-      virbr0_addrs = server.succeed("ip -6 addr show dev virbr0 2>&1 || true").strip()
-      print(f"virbr0 IPv6 addrs: {virbr0_addrs}")
-      neigh_state = server.succeed("ip -6 neigh show dev virbr0 2>&1 || true").strip()
-      print(f"virbr0 neighbors: {neigh_state}")
+      tap_addrs = server.succeed("ip -6 addr show 2>&1 || true").strip()
+      print(f"IPv6 addrs: {tap_addrs}")
+      neigh_state = server.succeed("ip -6 neigh show proxy 2>&1 || true").strip()
+      print(f"Proxy NDP entries: {neigh_state}")
 
-      # --- Test IPv6 reachability to the inner VM ---
-      # Ping the inner VM's IPv6 address from the outer server
+      # --- Test IPv6 reachability to the customer VM ---
+      # Ping the customer VM's IPv6 address from the outer server
       server.wait_until_succeeds(f"ping -6 -c1 -W5 {addr}", timeout=30)
-      print("Inner VM is reachable via IPv6 from server")
+      print("Customer VM is reachable via IPv6 from server")
 
-      # Ping the inner VM's IPv6 address from the client
+      # Ping the customer VM's IPv6 address from the client
       client.wait_until_succeeds(f"ping -6 -c1 -W5 {addr}", timeout=30)
-      print("Inner VM is reachable via IPv6 from client")
+      print("Customer VM is reachable via IPv6 from client")
 
-      # --- Test direct SSH to the inner VM via IPv6 ---
+      # --- Test direct SSH to the customer VM via IPv6 ---
       inner_hostname = client.succeed(
         f"ssh -o StrictHostKeyChecking=no root@{addr} hostname"
       ).strip()
-      print(f"Inner VM hostname via direct SSH: {inner_hostname}")
+      print(f"Customer VM hostname via direct SSH: {inner_hostname}")
       # The hostname may still be the base image default if
       # switch-to-configuration hasn't fully converged yet.
       # Just verify we can SSH; hostname correctness is a bonus.

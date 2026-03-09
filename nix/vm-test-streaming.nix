@@ -41,7 +41,9 @@ pkgs.testers.nixosTest {
 
     services.nixho = {
       enable = true;
-      ipv6Prefix = "fd00:1::/64";
+      ipv6Prefix = "fd00:1::";
+      ipv6PrefixLen = 64;
+      ipv6PrefixCustomerLen = 96;
       dnsPort = 53;
       sshPort = sshPort;
       # No baseImage — libvirtd will not be started.

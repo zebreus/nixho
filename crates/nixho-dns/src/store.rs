@@ -212,7 +212,7 @@ mod tests {
     use super::*;
 
     fn prefix64() -> Ipv6Prefix {
-        Ipv6Prefix::parse("fd00:1::/64").unwrap()
+        Ipv6Prefix::new("fd00:1::".parse().unwrap(), 64, 96).unwrap()
     }
 
     fn test_store() -> DnsStore {
@@ -326,7 +326,7 @@ mod tests {
 
     #[test]
     fn store_with_48_prefix() {
-        let prefix = Ipv6Prefix::parse("2001:db8:abcd::/48").unwrap();
+        let prefix = Ipv6Prefix::new("2001:db8:abcd::".parse().unwrap(), 48, 96).unwrap();
         let db = Db::open_in_memory().unwrap();
         let store = DnsStore::new(db, prefix).unwrap();
         let r1 = store.get_or_allocate("wide1").unwrap();

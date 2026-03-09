@@ -74,7 +74,9 @@
           nixho = app;
 
           # Base NixOS qcow2 disk image for VM provisioning.
-          # Built via make-disk-image with a minimal cloud-init-ready configuration.
+          # Built via make-disk-image with a minimal configuration.
+          # Network config is applied at boot by the nixho-net oneshot service
+          # that reads the cloud-init ISO (static IPv4 + IPv6 via tap device).
           base-image =
             let
               config =
@@ -84,14 +86,15 @@
                     imports = [
                       (modulesPath + "/profiles/qemu-guest.nix")
                     ];
-                    # Networking: enable DHCP on all interfaces so the VM
-                    # gets an address from libvirt's dnsmasq on virbr0.
-                    networking.useDHCP = true;
+                    # No DHCP — all network config comes from the cloud-init
+                    # ISO written by nixho during provisioning. The nixho-net
+                    # oneshot service below applies static IPv4 + IPv6 addresses
+                    # and link-local gateways on the VM's sole tap interface.
+                    networking.useDHCP = false;
                     networking.firewall.enable = false;
-                    # Force-load virtio network modules so DHCP works reliably
-                    # in nested virtualisation (udev detection can be flaky).
-                    # Also load AHCI for the SATA cdrom (cloud-init ISO on q35),
-                    # sr_mod for cdrom device support, and isofs for ISO filesystem.
+                    # Force-load virtio network modules so the NIC is available
+                    # at early boot. Also load AHCI/sr_mod/isofs for the
+                    # cloud-init SATA cdrom on q35.
                     boot.initrd.kernelModules = [
                       "virtio_net"
                       "virtio_pci"
@@ -109,10 +112,10 @@
                     users.users.root.openssh.authorizedKeys.keys = [ ];
 
                     # Oneshot service that mounts the cloud-init ISO and runs the
-                    # nixho-ipv6.sh script (if present) to assign the allocated
-                    # IPv6 address to the VM's network interface.
-                    systemd.services.nixho-ipv6 = {
-                      description = "Configure IPv6 and SSH keys from nixho cloud-init ISO";
+                    # nixho-ipv6.sh script (if present) to assign static IPv4
+                    # and IPv6 addresses to the VM's tap network interface.
+                    systemd.services.nixho-net = {
+                      description = "Configure network and SSH keys from nixho cloud-init ISO";
                       wantedBy = [ "multi-user.target" ];
                       after = [
                         "local-fs.target"
@@ -146,10 +149,10 @@
                         # Try to find and mount the cloud-init ISO (cidata volume)
                         MOUNTED=0
                         for dev in /dev/sr0 /dev/sda /dev/cdrom; do
-                          echo "nixho-ipv6: trying $dev"
+                          echo "nixho-net: trying $dev"
                           if [ -b "$dev" ] && mount -o ro "$dev" "$MOUNT_DIR" 2>&1; then
                             MOUNTED=1
-                            echo "nixho-ipv6: mounted $dev"
+                            echo "nixho-net: mounted $dev"
                             break
                           fi
                         done
@@ -158,23 +161,23 @@
                           CIDEV=$(blkid -t LABEL=cidata -o device 2>/dev/null | head -1)
                           if [ -n "$CIDEV" ] && mount -o ro "$CIDEV" "$MOUNT_DIR" 2>&1; then
                             MOUNTED=1
-                            echo "nixho-ipv6: mounted $CIDEV (by label)"
+                            echo "nixho-net: mounted $CIDEV (by label)"
                           fi
                         fi
                         if [ "$MOUNTED" -eq 0 ]; then
-                          echo "nixho-ipv6: no cloud-init ISO found, skipping"
+                          echo "nixho-net: no cloud-init ISO found, skipping"
                           exit 0
                         fi
                         ls -la "$MOUNT_DIR/" 2>&1 || true
                         if [ -f "$MOUNT_DIR/nixho-ipv6.sh" ]; then
-                          echo "nixho-ipv6: running IPv6 setup script"
-                          bash "$MOUNT_DIR/nixho-ipv6.sh" || echo "nixho-ipv6: IPv6 script failed with $?"
+                          echo "nixho-net: running network setup script"
+                          bash "$MOUNT_DIR/nixho-ipv6.sh" || echo "nixho-net: network script failed with $?"
                         else
-                          echo "nixho-ipv6: no nixho-ipv6.sh on ISO, skipping"
+                          echo "nixho-net: no nixho-ipv6.sh on ISO, skipping"
                         fi
                         # Install authorized keys for the outer server to SSH in
                         if [ -f "$MOUNT_DIR/authorized_keys" ]; then
-                          echo "nixho-ipv6: installing authorized_keys"
+                          echo "nixho-net: installing authorized_keys"
                           mkdir -p /root/.ssh
                           chmod 700 /root/.ssh
                           cat "$MOUNT_DIR/authorized_keys" >> /root/.ssh/authorized_keys
@@ -248,6 +251,7 @@
           vm-test-rebuild-substituter = import ./nix/vm-test-rebuild-substituter.nix { inherit self system; };
           vm-test-deploy-vm = import ./nix/vm-test-deploy-vm.nix { inherit self system; };
           vm-test-ipv6-routing = import ./nix/vm-test-ipv6-routing.nix { inherit self system; };
+          vm-test-internal-prefix = import ./nix/vm-test-internal-prefix.nix { inherit self system; };
           vm-test-streaming = import ./nix/vm-test-streaming.nix { inherit self system; };
         }
       );
@@ -324,7 +328,12 @@
 
                 services.nixho = {
                   enable = true;
-                  ipv6Prefix = "${prefix}/64";
+                  ipv6Prefix = prefix;
+                  ipv6PrefixLen = prefix_len;
+                  ipv6PrefixCustomerLen = 96;
+                  ipv4Prefix = "10.87.0.0";
+                  ipv4PrefixLen = 16;
+                  ipv4PrefixCustomerLen = 28;
                   sshPort = 22;
                   baseImage = self.packages.x86_64-linux.base-image;
                   vmMemoryKiB = 1048576;
@@ -392,6 +401,15 @@
                 services.openssh.enable = true;
                 services.openssh.settings.PermitRootLogin = "yes";
                 users.users.root.initialPassword = "root";
+
+                # These are required for the top-level NixOS evaluation to pass
+                # assertions, but are overridden by virtualisation.vmVariant when
+                # building the actual VM.
+                fileSystems."/" = {
+                  device = "/dev/vda";
+                  fsType = "ext4";
+                };
+                boot.loader.grub.device = "/dev/vda";
 
                 system.stateVersion = "25.05";
               }
