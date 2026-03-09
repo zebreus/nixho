@@ -30,11 +30,16 @@ impl DnsService {
         let zone = fqdn(&self.config.zone)?;
         let handler = NixhoDnsHandler::new(self.store.clone(), zone);
 
-        let udp = tokio::net::UdpSocket::bind(self.config.listen).await?;
-        let tcp = tokio::net::TcpListener::bind(self.config.listen).await?;
+        let listen = self.config.listen;
+        let udp = tokio::net::UdpSocket::bind(listen)
+            .await
+            .map_err(|e| format!("failed to bind DNS UDP socket on {listen}: {e}"))?;
+        let tcp = tokio::net::TcpListener::bind(listen)
+            .await
+            .map_err(|e| format!("failed to bind DNS TCP socket on {listen}: {e}"))?;
 
         tracing::info!(
-            listen = %self.config.listen,
+            listen = %listen,
             zone = %self.config.zone,
             prefix = %self.config.prefix.addr,
             prefix_len = self.config.prefix.prefix_len,

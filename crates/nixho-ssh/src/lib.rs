@@ -47,8 +47,11 @@ impl SshService {
     }
 
     pub async fn serve(&self) -> Result<(), Box<dyn std::error::Error>> {
-        let listener = tokio::net::TcpListener::bind(self.config.listen).await?;
-        tracing::info!(listen = %self.config.listen, "starting SSH server");
+        let listen = self.config.listen;
+        let listener = tokio::net::TcpListener::bind(listen)
+            .await
+            .map_err(|e| format!("failed to bind SSH TCP socket on {listen}: {e}"))?;
+        tracing::info!(listen = %listen, "starting SSH server");
 
         loop {
             let (stream, peer_addr) = listener.accept().await?;
