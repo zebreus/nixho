@@ -316,7 +316,11 @@
 
                           # Bring interface up
                           ip link set "$TAP_IF" up
-                          ip -6 r a ${prefix}/${toString prefix_len} dev "$TAP_IF"
+
+                          # Route the customer prefix via the VM's address (not on-link).
+                          # Using "via" avoids NDP for every customer address — the host
+                          # only needs to resolve the VM's own eth0 address once.
+                          ip -6 r a ${prefix}/${toString prefix_len} via ${nixho_v6_address} dev "$TAP_IF"
                         '';
                       in
                       pkgs.lib.mkForce [
