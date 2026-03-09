@@ -107,10 +107,32 @@ in
       after = [ "network.target" ] ++ lib.optionals (cfg.baseImage != null) [ "libvirtd.service" ];
       requires = lib.optionals (cfg.baseImage != null) [ "libvirtd.service" ];
 
-      # Ensure the libvirt default NAT network is running and has IPv6 enabled
+      # Ensure the libvirt default NAT network is running with DHCP but
+      # without dnsmasq DNS (which would conflict with nixho on port 53).
+      # We (re)define the default network from a custom XML that sets
+      # dns enable='no', keeping only the DHCP server on virbr0.
       preStart = lib.mkIf (cfg.baseImage != null) ''
+        NETXML=$(mktemp)
+        cat > "$NETXML" <<'EOF'
+        <network>
+          <name>default</name>
+          <forward mode='nat'/>
+          <bridge name='virbr0' stp='on' delay='0'/>
+          <dns enable='no'/>
+          <ip address='192.168.122.1' netmask='255.255.255.0'>
+            <dhcp>
+              <range start='192.168.122.2' end='192.168.122.254'/>
+            </dhcp>
+          </ip>
+        </network>
+        EOF
+        # Tear down the existing default network (if any) and redefine it
+        ${pkgs.libvirt}/bin/virsh net-destroy default 2>/dev/null || true
+        ${pkgs.libvirt}/bin/virsh net-undefine default 2>/dev/null || true
+        ${pkgs.libvirt}/bin/virsh net-define "$NETXML"
         ${pkgs.libvirt}/bin/virsh net-start default 2>/dev/null || true
         ${pkgs.libvirt}/bin/virsh net-autostart default 2>/dev/null || true
+        rm -f "$NETXML"
         # Ensure IPv6 is enabled on virbr0 (libvirt may create it with IPv6 disabled).
         # Toggle disable_ipv6 to force the kernel to re-initialise the IPv6 stack
         # on the interface (a single 0-write may not suffice if IPv6 was never active).
