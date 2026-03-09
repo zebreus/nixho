@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use russh::keys::PublicKey;
 use russh::server::{Auth, Handler, Msg, Session};
-use russh::{Channel, ChannelId};
+use russh::{Channel, ChannelId, Pty};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::Command;
 use tokio::sync::Mutex;
@@ -101,6 +101,42 @@ impl Handler for NixhoSshHandler {
             "session channel opened"
         );
         Ok(true)
+    }
+
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        _col_width: u32,
+        _row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        // Acknowledge the PTY allocation so the client doesn't hang,
+        // but we will reject the subsequent shell request.
+        session.channel_success(channel)?;
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_success(channel)?;
+        let hostname = self.hostname.as_deref().unwrap_or("unknown");
+        let msg = format!(
+            "nixho: interactive shells are not supported.\r\n\
+             nixho: host '{}' has not been provisioned yet.\r\n\
+             nixho: use nixos-rebuild to deploy a NixOS configuration to this host.\r\n",
+            hostname,
+        );
+        session.data(channel, msg.into())?;
+        session.exit_status_request(channel, 1)?;
+        session.close(channel)?;
+        Ok(())
     }
 
     async fn exec_request(
