@@ -258,6 +258,147 @@
 
       nixosModules.default = import ./nix/module.nix;
 
+      # Interactive test VM — build and run with:
+      #   nix build .#nixosConfigurations.test-vm.config.system.build.vm
+      #   sudo QEMU_OPTS='-serial telnet:localhost:4321,server,nowait' ./result/bin/run-nixos-vm
+      nixosConfigurations.test-vm =
+        let
+          # The routed prefix used for customer VMs
+          prefix = "fd23:1239:2912::";
+          prefix_len = 64;
+          # gateway ipv6
+          host_v6_address = "fd12:3456:7890::1";
+          # nixho VM ipv6
+          nixho_v6_address = "fd12:3456:7890::2";
+          # gateway ipv4
+          host_v4_address = "10.219.111.92";
+          # nixho host ipv4
+          nixho_v4_address = "10.219.111.93";
+        in
+        nixpkgs.lib.nixosSystem {
+          system = "x86_64-linux";
+          modules = [
+            self.nixosModules.default
+            { nixpkgs.overlays = [ self.overlays.default ]; }
+            (
+              { pkgs, modulesPath, ... }:
+              {
+                imports = [
+                  (modulesPath + "/profiles/qemu-guest.nix")
+                ];
+
+                # VM settings applied when building the run-*-vm script
+                virtualisation.vmVariant = {
+                  virtualisation = {
+                    cores = 4;
+                    memorySize = 8192;
+                    diskSize = 20480;
+                    qemu.options = [
+                      "-cpu"
+                      "host"
+                      "-enable-kvm"
+                    ];
+                    qemu.networkingOptions =
+                      let
+                        up-script = pkgs.writeScript "setup-network" ''
+                          #!/usr/bin/env bash
+                          set -ex
+
+                          TAP_IF="$1"
+
+                          # Assign IP to host side
+                          ip addr add ${host_v4_address}/24 dev "$TAP_IF"
+                          ip -6 addr add ${host_v6_address}/64 dev "$TAP_IF"
+
+                          # Bring interface up
+                          ip link set "$TAP_IF" up
+                          ip -6 r a ${prefix}/${toString prefix_len} dev "$TAP_IF"
+                        '';
+                      in
+                      pkgs.lib.mkForce [
+                        "-net nic,netdev=nixhonet0,model=virtio"
+                        "-netdev tap,id=nixhonet0,script=${up-script},downscript=no,ifname=nixho-test-vm0"
+                      ];
+                  };
+                };
+
+                services.nixho = {
+                  enable = true;
+                  ipv6Prefix = "${prefix}/64";
+                  sshPort = 22;
+                  baseImage = self.packages.x86_64-linux.base-image;
+                  vmMemoryKiB = 1048576;
+                  vmVcpus = 2;
+                };
+
+                # Setup networking
+                networking = {
+                  defaultGateway = host_v4_address;
+                  defaultGateway6 = host_v6_address;
+                  interfaces = {
+                    eth0 = {
+                      ipv4 = {
+                        addresses = [
+                          {
+                            address = nixho_v4_address;
+                            prefixLength = 24;
+                          }
+                        ];
+                      };
+                      ipv6 = {
+                        addresses = [
+                          {
+                            address = nixho_v6_address;
+                            prefixLength = 64;
+                          }
+                        ];
+                      };
+                    };
+                    # Route the customer prefix to loopback inside the VM by default so nixho can listen on it
+                    # When VMs are spawned they should get more specific routes with their allocated addresses which will take precedence over this one
+                    lo = {
+                      ipv6.routes = [
+                        {
+                          address = "${prefix}";
+                          prefixLength = 64;
+                          type = "local";
+                        }
+                      ];
+                    };
+                  };
+                };
+
+                # Nix flakes support for nixos-rebuild
+                nix.settings.experimental-features = [
+                  "nix-command"
+                  "flakes"
+                ];
+
+                # Quality-of-life for interactive use
+                environment.systemPackages = with pkgs; [
+                  sqlite
+                  libvirt
+                  vim
+                  htop
+                  dnsutils
+                  iproute2
+                  openssh
+                  sshpass
+                ];
+
+                # networking.firewall.trustedInterfaces = [ "virbr0" ];
+
+                # Permit root login for easy testing
+                services.openssh.enable = true;
+                services.openssh.settings.PermitRootLogin = "yes";
+                users.users.root.initialPassword = "root";
+
+                system.stateVersion = "25.05";
+              }
+            )
+          ];
+        };
+
       devShells = forAllSystems (
         { pkgs, ... }:
         let
